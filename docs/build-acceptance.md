@@ -19,6 +19,8 @@ Forbidden globs match complete repository-relative paths, case-insensitively.
 Use either slash in a pattern. A leading slash is optional. `*` and `?` stay
 within one component. A directory component `**` matches zero or more levels,
 so `**/*.ps1` includes root files. A trailing slash covers the subtree.
+If the last component has no wildcard, the pattern covers both the exact
+path and everything beneath it, even without a trailing slash.
 
 On Windows the read-only sandbox can permit writes. The host compares Git
 candidate trees across planning, repair and finalization. **Ignored files
@@ -30,9 +32,11 @@ The limits remain in force. A plain `adjust` after a block requests a new
 read-only plan. Integrity failures require inspection.
 
 The host rechecks the accepted tree before and after read-only finalization.
+The host uses the repository's normal Git configuration. A signing prompt or a hook that edits the message or staged files blocks acceptance.
 Git runs normal commit hooks **in a detached preparation checkout** with
 repository attribution. Hooks that require a named branch may fail. Only a
 verified commit with the accepted tree, parent and message can advance the
 worker branch. The final `done` reply includes `commit_sha`. On restart the
 host reconciles the recorded preparation and branch without rerunning hooks.
 Failed preparations remain in the pair directory for inspection.
+They are registered worktrees of the source repository. After inspection, remove each with `git worktree remove <path>`.

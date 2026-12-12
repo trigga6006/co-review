@@ -83,6 +83,7 @@ function ConvertTo-BuildPathRegex {
             if ($i -lt $parts.Count-1) { $expr += '/' }
         }
     }
+    if ($parts[-1] -notmatch '[*?]') { $expr += '(?:/.+)?' }
     return [regex]::new($expr+'\z','IgnoreCase,CultureInvariant,Singleline',[TimeSpan]::FromSeconds(1))
 }
 

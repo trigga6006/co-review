@@ -1849,6 +1849,13 @@ function Test-BuildHostControls {
             Write-CoReviewJson $file @{nested=@(@{deep=@{body=$unicode}}); retried=$true}
             $release.EndInvoke($pending)
             Assert-True (([IO.File]::ReadAllText($file) | ConvertFrom-Json).retried) "atomic replacement waits for reader"
+            $release.Commands.Clear()
+            [void]$release.AddScript('param($path) Start-Sleep -Milliseconds 300; [IO.File]::SetAttributes($path,"Normal")').AddArgument($file)
+            [IO.File]::SetAttributes($file,"ReadOnly")
+            $pending = $release.BeginInvoke()
+            Write-CoReviewJson $file @{nested=@(@{deep=@{body=$unicode}}); writable=$true}
+            $release.EndInvoke($pending)
+            Assert-True (([IO.File]::ReadAllText($file) | ConvertFrom-Json).writable) "atomic replacement retries temporary access denial"
         } finally { $reader.Dispose(); $release.Dispose() }
         $reader = [IO.File]::Open($file,"Open","Read","ReadWrite")
         try { Assert-BuildFailure { Write-CoReviewJson $file @{broken=$true} } ".+" }
@@ -1921,6 +1928,12 @@ function Test-BuildCommitRecovery {
 }
 
 function Test-BuildGuard {
+    Invoke-BuildFixture {
+        $meta.forbid_paths = @("sub folder")
+        [IO.File]::AppendAllText("$($meta.project_cwd)\tracked.txt","change")
+        $guard = Measure-BuildCandidate $meta $pair.pair_dir
+        Assert-True (!$guard.passed -and $guard.violations -contains "Forbidden path: sub folder/tracked.txt") "bare directory forbids tracked descendants"
+    }
     Invoke-BuildFixture {
         $w = $meta.worktree_path
         $dir = $meta.project_cwd

@@ -16,7 +16,7 @@ function Write-CoReviewJson {
                 if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temp, $Path, [NullString]::Value) }
                 else { [IO.File]::Move($temp, $Path) }
                 break
-            } catch [IO.IOException] {
+            } catch [IO.IOException], [UnauthorizedAccessException] {
                 # Ordinary readers may temporarily deny delete sharing on Windows.
                 if ($retry -ge 40) { throw }
                 Start-Sleep -Milliseconds 50
