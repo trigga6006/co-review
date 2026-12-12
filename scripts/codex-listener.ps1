@@ -44,8 +44,8 @@ function Close-CoReviewListenerResources {
     try { Stop-CoReviewAppServerClient -Client $script:appServerClient } catch {}
     try { $inboxSignal.Dispose() } catch {}
     try {
-        if ($null -ne $script:listenerMeta -and [string]$script:listenerMeta.mode -in @("workhorse", "imagegen")) {
-            Release-WriterLease -PairId $PairId -WorkingDirectory ([string]$script:listenerMeta.project_cwd)
+        if ($null -ne $script:listenerMeta -and (Test-CoReviewWriter $script:listenerMeta.mode)) {
+            Release-WriterLease -PairId $PairId -WorkingDirectory (Get-CoReviewLeaseDirectory $script:listenerMeta)
         }
     } catch {}
     Remove-Item -ErrorAction SilentlyContinue $pidFile
@@ -74,7 +74,16 @@ $workerSandbox = [string]$meta.sandbox
 $workerIsolation = [string]$meta.isolation
 
 $metadataError = ""
-if ($workerMode -notin @("review", "workhorse", "imagegen")) {
+if ($workerMode -eq "build") {
+    . (Join-Path $PSScriptRoot "worktrees.ps1")
+    . (Join-Path $PSScriptRoot "build.ps1")
+    try {
+        Assert-BuildMetadata $meta $PairId
+        if ($DryRun -or $CodexBin -ne $meta.codex_bin -or $CodexModel -ne $meta.codex_model -or $CodexReasoning -ne $meta.codex_reasoning) {
+            throw "Build listener overrides are unavailable"
+        }
+    } catch { $metadataError = $_.Exception.Message }
+} elseif ($workerMode -notin @("review", "workhorse", "imagegen")) {
     $metadataError = "Invalid worker mode '$workerMode' in schema-v$schemaVersion pair metadata"
 } elseif ($workerSandbox -notin @("read-only", "workspace-write", "danger-full-access")) {
     $metadataError = "Invalid worker sandbox '$workerSandbox' in schema-v$schemaVersion pair metadata"
@@ -148,6 +157,7 @@ Write-Host ""
 # Working dir for codex calls - the project, not the pair dir
 $workDir = $meta.project_cwd
 if ([string]::IsNullOrWhiteSpace($workDir) -or -not (Test-Path $workDir)) {
+    if ($workerMode -eq "build") { throw "Build working directory is missing" }
     $workDir = (Get-Location).Path
 }
 
@@ -159,25 +169,30 @@ function Write-Log {
 
 function Get-State {
     if (Test-Path $stateFile) {
-        $loaded = Get-Content $stateFile -Raw | ConvertFrom-Json
+        $loaded = Get-Content $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+        if ($workerMode -eq "build" -and !$loaded.phase) { throw "Invalid build state" }
         if ($null -eq $loaded.PSObject.Properties['completed_turns']) { $loaded | Add-Member completed_turns 0 -Force }
         if ($null -eq $loaded.PSObject.Properties['inbox_offset']) { $loaded | Add-Member inbox_offset 0 -Force }
         if ($null -eq $loaded.PSObject.Properties['codex_thread_id']) { $loaded | Add-Member codex_thread_id $null -Force }
         return $loaded
     }
+    if ($workerMode -eq "build") { throw "Missing build state" }
     return [PSCustomObject]@{ last_processed = $null; codex_session_id = $null; codex_thread_id = $null; inbox_offset = 0; msg_counter = 0; completed_turns = 0 }
 }
 
 function Save-State {
     param($state)
-    $json = $state | ConvertTo-Json
-    [System.IO.File]::WriteAllText($stateFile, $json, [System.Text.UTF8Encoding]::new($false))
+    Write-CoReviewJson $stateFile $state
+}
+
+function New-ReplyId {
+    $cnt = Get-NextCoReviewSequence -PairId $PairId -PairDir $pairDir -Channel "outbox" -FallbackQueuePath $toClaude
+    return "cdx-{0:D4}" -f $cnt
 }
 
 function Append-Reply {
-    param([string]$InReplyTo, [string]$Content, [string]$ErrMsg = "")
-    $cnt = Get-NextCoReviewSequence -PairId $PairId -PairDir $pairDir -Channel "outbox" -FallbackQueuePath $toClaude
-    $replyId = "cdx-{0:D4}" -f $cnt
+    param([string]$InReplyTo, [string]$Content, [string]$ErrMsg = "", [string]$ReplyId, $BuildResult)
+    if (!$ReplyId) { $ReplyId = New-ReplyId }
     $obj = @{
         id = $replyId
         ts = (Get-Date).ToString("o")
@@ -187,6 +202,10 @@ function Append-Reply {
         content = $Content
     }
     if ($ErrMsg) { $obj.error = $ErrMsg }
+    if ($BuildResult) {
+        $obj.state = $BuildResult.kind
+        if ($obj.state -in @("plan","ready")) { $obj.checkpoint = $obj.state; $obj.state = "checkpoint" }
+    }
     $line = $obj | ConvertTo-Json -Compress -Depth 10
     [System.IO.File]::AppendAllText($toClaude, ($line + [Environment]::NewLine), [System.Text.UTF8Encoding]::new($false))
     Signal-CoReviewChannel -PairId $PairId -Channel "outbox"
@@ -275,7 +294,7 @@ function Invoke-Codex {
         # clap rejects `--sandbox` etc. after the subcommand name.
         # Explicit selections pin model/reasoning. Sentinel values omit those
         # flags so Codex can honor the user's own ~/.codex/config.toml defaults.
-        $codexArgs = @("-a", "never")
+        $codexArgs = @("-a", "never") + (Get-CoReviewLeafArguments)
         if ($Search) { $codexArgs += "--search" }
         foreach ($dir in $validatedAddDirs) { $codexArgs += @("--add-dir", $dir) }
         $codexArgs += @(
@@ -315,7 +334,7 @@ function Invoke-Codex {
         $procInfo.UseShellExecute = $false
         $procInfo.CreateNoWindow = $false
 
-        $proc = [System.Diagnostics.Process]::Start($procInfo)
+        $proc = Start-CoReviewRedirectedProcess $procInfo
 
         if (-not [string]::IsNullOrWhiteSpace($ProgressStateFile)) {
             Remove-Item -LiteralPath $ProgressStateFile -Force -ErrorAction SilentlyContinue
@@ -490,6 +509,93 @@ function Invoke-Codex {
     }
 }
 
+function Invoke-BuildDispatch {
+    param($State, $Message, [int]$TimeoutSec)
+    $ErrorActionPreference = "Stop"
+    $fresh = Get-NormalizedPairMetadata $pairDir
+    Assert-BuildMetadata $fresh $PairId
+    if ((ConvertTo-Json $fresh -Depth 30) -cne (ConvertTo-Json $meta -Depth 30)) { throw "Build metadata changed during execution" }
+    $phase = Get-BuildPhase $meta $State $Message
+    $rules = @(Read-BuildRules $meta $State $Message)
+    if (!(Test-CoReviewAppServerClientAlive $script:appServerClient)) {
+        $script:appServerClient = Start-CoReviewAppServerClient -CodexBin $CodexBin -WorkingDirectory $workDir -ConnectionMode direct -BuildPairDir $pairDir
+        $script:appServerLoadedThreadId = ""
+    } else {
+        [void](Get-CoReviewBuildServers $script:appServerClient $workDir -VerifyDisabled)
+    }
+    if (!$script:appServerLoadedThreadId) {
+        $id = Open-CoReviewAppServerThread -Client $script:appServerClient -ExistingThreadId $State.codex_thread_id -WorkingDirectory $workDir -Sandbox read-only -Model $CodexModel -WorkspaceRoots @($meta.worktree_path)
+        $State.codex_thread_id = $id
+        Save-State $State
+        $script:appServerLoadedThreadId = $id
+    }
+    if ($State.codex_thread_id -cne $script:appServerLoadedThreadId) { throw "Loaded build thread identity mismatch" }
+    if ($Message.refresh_rules -or $Message.type -eq "adjust") {
+        $State.effective_rules = @($rules | Select-Object path,sha256)
+        $State.pending_plan = $State.approved_plan = $State.last_ready = $null
+        $State.phase = "planning"
+        Save-State $State
+    }
+    if ($Message.type -eq "go") { $State.approved_plan = $State.pending_plan }
+    $turn = @{
+        Client=$script:appServerClient; PairId=$PairId; ThreadId=$State.codex_thread_id; MessageId=$Message.id
+        WorkingDirectory=$workDir; OutboxPath=$toClaude; ActiveTurnFile=$activeTurnFile
+        Model=$CodexModel; Reasoning=$CodexReasoning; TimeoutSec=$TimeoutSec; OutputSchema=Get-BuildSchema
+        # Charge each flushed turn/start, even when the reply or its repair fails validation.
+        OnDispatched={ $State.completed_turns++; Save-State $State }
+        MaxProgressUpdates=$meta.max_progress_updates; ProgressMinIntervalSec=$meta.progress_min_interval_sec
+    }
+    $writable = $phase -eq "implementing"
+    $allowed = if ($writable) { @("question","ready","blocked") } else { @("question","plan","blocked") }
+    for ($attempt = 0; $attempt -le 1; $attempt++) {
+        $number = $State.completed_turns + 1
+        if ($meta.max_turns -and $number -gt $meta.max_turns) { throw "Malformed build reply. No turn budget for repair." }
+        if ($attempt) {
+            [void](Get-CoReviewBuildServers $script:appServerClient $workDir -VerifyDisabled)
+            $rules = @(Read-BuildRules $meta $State $Message)
+            $turn.Repair = $true
+            $turn.MaxProgressUpdates = 0
+        }
+        $turn.Prompt = New-BuildEnvelope $meta $State $Message $phase $rules $number $TimeoutSec
+        if ($attempt) {
+            $turn.Prompt += "`nREAD-ONLY FORMAT REPAIR ONLY. Do no work or edits. Reformat your previous report as one schema object. Allowed kinds: $($allowed -join ', ')."
+        }
+        $readOnly = !$writable -or $attempt
+        $turn.BuildPolicy = if ($readOnly) { @{type="readOnly"} } else {
+            @{type="workspaceWrite"; writableRoots=@($meta.worktree_path); networkAccess=$false}
+        }
+        Assert-CoReviewBuildCheckout $meta $PairId
+        if ($readOnly) { $before = Get-CoReviewCandidateTree $meta $pairDir }
+        if (Test-Path -LiteralPath $cancelMarker) { throw "Build cancelled before dispatch" }
+        if (!$readOnly) {
+            # An invalid final or interrupted turn must never make this approval reusable.
+            $State.writable_request = @{id=$Message.id; action=$Message.type; in_reply_to=$Message.in_reply_to}
+            Save-State $State
+        }
+        try {
+            $result = Invoke-CoReviewAppServerTurn @turn
+        } catch {
+            $State.integrity_error = "Build execution failed. Inspect the worktree before restarting."
+            throw
+        } finally {
+            try {
+                Assert-CoReviewBuildCheckout $meta $PairId
+                if ($readOnly -and (Get-CoReviewCandidateTree $meta $pairDir) -cne $before) {
+                    throw "Read-only build turn changed the candidate tree"
+                }
+            } catch {
+                $State.integrity_error = $_.Exception.Message
+                throw
+            }
+        }
+        $reply = ConvertFrom-BuildReply $result.Reply
+        if (!$reply) { continue }
+        if ($reply.kind -cnotin $allowed) { throw "Build protocol error. Unexpected $($reply.kind) during $phase" }
+        return [pscustomobject]@{ kind=$reply.kind; body=$reply.body; phase=$phase }
+    }
+    throw "Malformed build reply after one read-only format repair"
+}
+
 # Main loop
 Write-Log "Listener started for $PairId"
 $lastActivityAt = [DateTimeOffset]::Now
@@ -529,7 +635,8 @@ if (Test-Path -LiteralPath $activeTurnFile -PathType Leaf) {
                     $recoveryState | Add-Member -NotePropertyName inbox_offset -NotePropertyValue ([long]$interruptedRecord[0].end_offset) -Force
                 }
                 $completed = if ($null -ne $recoveryState.PSObject.Properties['completed_turns']) { [int]$recoveryState.completed_turns } else { 0 }
-                $recoveryState | Add-Member -NotePropertyName completed_turns -NotePropertyValue ($completed + 1) -Force
+                if ($workerMode -eq "build") { $recoveryState.integrity_error = "Interrupted build requires inspection" }
+                else { $recoveryState | Add-Member -NotePropertyName completed_turns -NotePropertyValue ($completed + 1) -Force }
                 # Persist the no-replay boundary before publishing a terminal
                 # reply. A crash after the reply can then never re-execute the
                 # interrupted request on the next restart.
@@ -601,6 +708,7 @@ while ($true) {
         $capturedThreadId = $null
         $terminalContent = ""
         $terminalError = ""
+        $buildResult = $null
         $cancelMarker = Join-Path $cancelDir ([string]$msg.id + ".cancel")
         $completedTurns = if ($null -ne $state.PSObject.Properties['completed_turns']) { [int]$state.completed_turns } else { 0 }
         $maxTurns = [int]$meta.max_turns
@@ -610,6 +718,15 @@ while ($true) {
         } elseif ($maxTurns -gt 0 -and $completedTurns -ge $maxTurns) {
             $terminalError = "Worker turn limit reached ($maxTurns). Start a fresh worker or explicitly create one with a larger -MaxTurns value."
             Write-Log "Rejected $($msg.id): max_turns=$maxTurns"
+        } elseif ($workerMode -eq "build") {
+            try {
+                $effectiveTimeout = if ($msg.turn_timeout_sec -gt 0) { [int]$msg.turn_timeout_sec } else { $CodexTimeoutSec }
+                $buildResult = Invoke-BuildDispatch $state $msg $effectiveTimeout
+                $terminalContent = $buildResult.body
+            } catch {
+                $terminalError = $_.Exception.Message
+                Write-Log "Build $($msg.id) failed: $terminalError"
+            }
         } elseif ($DryRun) {
             $terminalContent = "[DRY RUN] Echo of your message:`n`n$($msg.content)"
         } else {
@@ -697,11 +814,14 @@ while ($true) {
 
         # Commit the no-replay boundary before publishing the terminal reply or
         # clearing the recovery marker.
-        $state = Get-State
+        $replyId = $null
+        if ($workerMode -eq "build") {
+            $replyId = New-ReplyId
+            if ($buildResult) { Complete-BuildReply $state $msg $buildResult $replyId }
+        } else { $state = Get-State }
         $state.last_processed = $msg.id
         $state | Add-Member -NotePropertyName inbox_offset -NotePropertyValue ([long]$msg._queue_end_offset) -Force
-        $completed = if ($null -ne $state.PSObject.Properties['completed_turns']) { [int]$state.completed_turns } else { 0 }
-        $state | Add-Member -NotePropertyName completed_turns -NotePropertyValue ($completed + 1) -Force
+        if ($workerMode -ne "build") { $state.completed_turns++ }
         if ($capturedSid) {
             $state | Add-Member -NotePropertyName codex_session_id -NotePropertyValue $capturedSid -Force
         }
@@ -709,7 +829,7 @@ while ($true) {
             $state | Add-Member -NotePropertyName codex_thread_id -NotePropertyValue $capturedThreadId -Force
         }
         Save-State $state
-        $rid = Append-Reply -InReplyTo $msg.id -Content $terminalContent -ErrMsg $terminalError
+        $rid = Append-Reply -InReplyTo $msg.id -Content $terminalContent -ErrMsg $terminalError -ReplyId $replyId -BuildResult $buildResult
         if ($DryRun) { Write-Host "<<< Replied (dry run) as $rid" -ForegroundColor Magenta }
         elseif ([string]::IsNullOrWhiteSpace($terminalError)) {
             Write-Host "<<< Replied as $rid ($($terminalContent.Length) chars)" -ForegroundColor Magenta

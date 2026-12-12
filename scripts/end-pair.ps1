@@ -54,7 +54,7 @@ Invoke-WithCoReviewMutex -Name $mutexName -ScriptBlock {
         throw "The shared Codex turn could not be interrupted and its dedicated broker could not be safely terminated. Shutdown remains queued; refusing to kill the listener or remove worker state while writable work may still be executing."
     }
     if ($listenerStillAlive -and $null -ne $listenerPid) { Stop-CoReviewProcessTree -ProcessId $listenerPid }
-    if ([string]$meta.mode -in @("workhorse", "imagegen")) { Release-WriterLease -PairId $PairId -WorkingDirectory ([string]$meta.project_cwd) }
+    if ((Test-CoReviewWriter $meta.mode)) { Release-WriterLease -PairId $PairId -WorkingDirectory (Get-CoReviewLeaseDirectory $meta) }
 
     if ($RemoveWorktree -and [string]$meta.isolation -eq "worktree" -and -not [string]::IsNullOrWhiteSpace([string]$meta.worktree_path)) {
         if (Test-CoReviewWorktreeHasChanges -Path ([string]$meta.worktree_path)) { throw "Managed worktree has uncommitted changes; refusing removal" }

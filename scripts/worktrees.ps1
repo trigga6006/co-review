@@ -1,26 +1,76 @@
 # Managed Git worktree helpers for isolated Codex workhorses.
 
 function Get-CoReviewWorktreeRoot {
+    if ($env:CO_REVIEW_WORKTREE_HOME) { return [IO.Path]::GetFullPath($env:CO_REVIEW_WORKTREE_HOME) }
     return (Join-Path $env:USERPROFILE ".cc-codex-worktrees")
+}
+
+function Invoke-CoReviewGit {
+    param([string]$Root, [string[]]$Arguments, [string]$Index)
+    $psi = [Diagnostics.ProcessStartInfo]::new("git.exe")
+    $psi.WorkingDirectory = $Root
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+    $psi.Arguments = ($Arguments | ForEach-Object { ConvertTo-CoReviewCommandLineArgument $_ }) -join " "
+    if ($Index) { $psi.EnvironmentVariables["GIT_INDEX_FILE"] = $Index }
+    $proc = [Diagnostics.Process]::Start($psi)
+    try {
+        $errors = $proc.StandardError.ReadToEndAsync()
+        $output = $proc.StandardOutput.ReadToEnd()
+        $proc.WaitForExit()
+        if ($proc.ExitCode -ne 0) { throw "git $($Arguments[0]) failed in $Root ($($errors.Result.Trim()))" }
+        return $output.TrimEnd([char[]]"`r`n")
+    } finally { $proc.Dispose() }
+}
+
+function Assert-CoReviewBuildCheckout {
+    param($Meta, [string]$PairId)
+    $root = Get-CanonicalDirectory (Join-Path (Get-CoReviewWorktreeRoot) $PairId)
+    $task = Get-CanonicalDirectory (Join-Path $root $Meta.task_relative_path)
+    $sourceTask = [IO.Path]::GetFullPath((Join-Path $Meta.source_repo $Meta.task_relative_path)).TrimEnd('\')
+    if ($root -ne $Meta.worktree_path -or $task -ne $Meta.project_cwd -or
+        $sourceTask -ne $Meta.source_project_cwd -or
+        ($task -ne $root -and !$task.StartsWith("$root\")) -or
+        $Meta.worktree_branch -cne "codex-worker/$PairId" -or $Meta.base_commit -cnotmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') {
+        throw "Build managed worktree metadata mismatch"
+    }
+    $identity = (Invoke-CoReviewGit $root @("rev-parse","--path-format=absolute","--show-toplevel","--git-common-dir","HEAD")) -split '\r?\n'
+    $common = Invoke-CoReviewGit $Meta.source_repo @("rev-parse","--path-format=absolute","--git-common-dir")
+    if ($identity.Count -ne 3 -or (Get-CanonicalDirectory $identity[0]) -ne $root -or $identity[1] -ne $common -or
+        $identity[2] -cne $Meta.base_commit -or (Invoke-CoReviewGit $root @("branch","--show-current")) -cne $Meta.worktree_branch -or
+        (Get-CanonicalDirectory (Invoke-CoReviewGit $task @("rev-parse","--show-toplevel"))) -ne $root) {
+        throw "Build checkout repository, branch or HEAD changed"
+    }
+}
+
+function Get-CoReviewCandidateTree {
+    param($Meta, [string]$PairDir)
+    $index = Join-Path $PairDir ("index-" + [guid]::NewGuid().ToString("N"))
+    $root = $Meta.worktree_path
+    try {
+        [void](Invoke-CoReviewGit $root @("read-tree",$Meta.base_commit) $index)
+        [void](Invoke-CoReviewGit $root @("add","-A","--",".") $index)
+        $tree = Invoke-CoReviewGit $root @("write-tree") $index
+        if ($tree -cnotmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') { throw "Invalid candidate tree" }
+        return $tree
+    } finally { [IO.File]::Delete($index) }
 }
 
 function Get-CoReviewGitInfo {
     param([Parameter(Mandatory=$true)][string]$Path)
-    $repoOutput = @(& git -C $Path rev-parse --show-toplevel 2>$null)
-    $repoExit = $LASTEXITCODE
-    $repoRoot = if ($repoOutput.Count -gt 0) { [string]$repoOutput[0] } else { "" }
-    if ($repoExit -ne 0 -or [string]::IsNullOrWhiteSpace($repoRoot)) { throw "Not a Git repository: $Path" }
+    $repoRoot = Invoke-CoReviewGit $Path @("rev-parse","--show-toplevel")
     $repoRoot = [System.IO.Path]::GetFullPath([string]$repoRoot)
-    $headOutput = @(& git -C $repoRoot rev-parse HEAD 2>$null)
-    $head = if ($headOutput.Count -gt 0) { [string]$headOutput[0] } else { "" }
-    $branchOutput = @(& git -C $repoRoot branch --show-current 2>$null)
-    $branch = if ($branchOutput.Count -gt 0) { [string]$branchOutput[0] } else { "" }
-    $dirtyLines = @(& git -C $repoRoot status --porcelain --untracked-files=normal 2>$null)
+    $head = Invoke-CoReviewGit $repoRoot @("rev-parse","--verify","HEAD")
+    $branch = Invoke-CoReviewGit $repoRoot @("branch","--show-current")
+    $dirtyLines = Invoke-CoReviewGit $repoRoot @("--no-optional-locks","status","--porcelain","--untracked-files=normal")
     return [PSCustomObject]@{
         repo_root = $repoRoot
         head = [string]$head
         branch = [string]$branch
-        dirty = ($dirtyLines.Count -gt 0)
+        dirty = ($dirtyLines.Length -gt 0)
     }
 }
 
@@ -44,7 +94,7 @@ function New-CoReviewManagedWorktree {
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        & git -C $info.repo_root worktree add -b $branch $worktreePath HEAD 2>&1 | Out-Null
+        & git -C $info.repo_root worktree add -b $branch $worktreePath $info.head 2>&1 | Out-Null
         $gitExit = $LASTEXITCODE
     } finally { $ErrorActionPreference = $previousPreference }
     if ($gitExit -ne 0) { throw "git worktree add failed for $worktreePath" }

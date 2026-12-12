@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)][string]$Name,
-    [Parameter(Mandatory=$true)][ValidateSet("review", "workhorse", "imagegen")][string]$Mode,
+    [Parameter(Mandatory=$true)][ValidateSet("review", "workhorse", "imagegen", "build")][string]$Mode,
     [string]$Task = "",
     [string]$ProjectCwd = "",
     [string]$CodexBin = "",
@@ -26,6 +26,9 @@ param(
     [string[]]$ConfigOverride = @(),
     [switch]$AllowUnknownModel,
     [switch]$AllowDirtyBase,
+    [string]$AcceptanceCriteria, [string]$OutOfScope,
+    [string[]]$RulesFile = @(), [string[]]$ForbidPath = @(),
+    [ValidateRange(0, 2147483647)][int]$MaxChangedLines = 200, [switch]$AllowBinary,
     [switch]$ConfirmDangerFullAccess,
     [switch]$NoSpawn,
     [switch]$DryRunListener
@@ -42,7 +45,15 @@ Assert-ValidCodexBin -CodexBin $CodexBin
 $capabilities = Get-CodexCapabilities -CodexBin $CodexBin
 $selection = Resolve-CoReviewRoleSelection -Capabilities $capabilities -Mode $Mode -Model $Model -Reasoning $Reasoning -AllowUnknownModel:$AllowUnknownModel
 
+if ($Mode -eq "build") {
+    if (!$PSBoundParameters.ContainsKey("MaxTurns")) { $MaxTurns = 12 }
+    if (!$PSBoundParameters.ContainsKey("MaxProgressUpdates")) { $MaxProgressUpdates = 6 }
+    if (!$PSBoundParameters.ContainsKey("TimeoutSec")) { $TimeoutSec = 900 }
+}
+
 $params = @{
+    AcceptanceCriteria=$AcceptanceCriteria; OutOfScope=$OutOfScope; RulesFile=$RulesFile
+    ForbidPath=$ForbidPath; MaxChangedLines=$MaxChangedLines; AllowBinary=$AllowBinary
     WorkerName = $Name; Mode = $Mode; Task = $Task; ProjectCwd = $ProjectCwd; CodexBin = $CodexBin
     CodexModel = $selection.model; CodexReasoning = $selection.reasoning; Isolation = $Isolation; Sandbox = $Sandbox
     WindowMode = $WindowMode; CodexTimeoutSec = $TimeoutSec; MaxTurns = $MaxTurns; IdleTimeoutSec = $IdleTimeoutSec; MaxProgressUpdates = $MaxProgressUpdates

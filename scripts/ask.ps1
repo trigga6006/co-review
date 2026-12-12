@@ -1,9 +1,9 @@
 # co-review: ask.ps1
 # Convenience: send a message and block until Codex replies. Prints the reply.
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName="Inline")]
 param(
     [Parameter(Mandatory=$true)][string]$PairId,
-    [Parameter(Mandatory=$true, ParameterSetName="Inline")][string]$Message,
+    [Parameter(ParameterSetName="Inline")][string]$Message,
     [Parameter(Mandatory=$true, ParameterSetName="File")][string]$MessageFile,
     [string]$Type = "request",
     [int]$TimeoutSec = 600,
@@ -15,7 +15,8 @@ param(
     [switch]$RawJson,
     [switch]$Queue,
     [switch]$LeaveRunning,
-    [switch]$AllowErrorReply
+    [switch]$AllowErrorReply,
+    [string]$InReplyTo, [switch]$RefreshRules
 )
 
 $ErrorActionPreference = "Stop"
@@ -30,9 +31,9 @@ if (Test-Path -LiteralPath $toClaude -PathType Leaf) { $outboxOffset = (Get-Item
 
 # Invoke send.ps1 in-process via the call operator (no subshell, no exec-policy flag).
 if ($PSCmdlet.ParameterSetName -eq "File") {
-    $msgId = (& $sendPath -PairId $PairId -Type $Type -MessageFile $MessageFile -Model $Model -Reasoning $Reasoning -TurnTimeoutSec $TurnTimeoutSec -Queue:$Queue | Select-Object -Last 1).ToString().Trim()
+    $msgId = (& $sendPath -PairId $PairId -Type $Type -InReplyTo $InReplyTo -RefreshRules:$RefreshRules -MessageFile $MessageFile -Model $Model -Reasoning $Reasoning -TurnTimeoutSec $TurnTimeoutSec -Queue:$Queue | Select-Object -Last 1).ToString().Trim()
 } else {
-    $msgId = (& $sendPath -PairId $PairId -Type $Type -Message $Message -Model $Model -Reasoning $Reasoning -TurnTimeoutSec $TurnTimeoutSec -Queue:$Queue | Select-Object -Last 1).ToString().Trim()
+    $msgId = (& $sendPath -PairId $PairId -Type $Type -InReplyTo $InReplyTo -RefreshRules:$RefreshRules -Message $Message -Model $Model -Reasoning $Reasoning -TurnTimeoutSec $TurnTimeoutSec -Queue:$Queue | Select-Object -Last 1).ToString().Trim()
 }
 if ([string]::IsNullOrWhiteSpace($msgId)) {
     Write-Error "send.ps1 did not return a message id"
@@ -87,6 +88,8 @@ if ($reply.error -and -not $AllowErrorReply) {
     throw "Codex turn $msgId failed: $($reply.error)"
 } elseif ($RawJson) {
     Write-Output ($reply | ConvertTo-Json -Compress -Depth 10)
+} elseif ((Get-NormalizedPairMetadata $pairDir).mode -eq "build") {
+    Write-Output $reply
 } else {
     Write-Host ""
     Write-Host "=== Codex reply ($($reply.id), in reply to $($reply.in_reply_to)) ===" -ForegroundColor Green

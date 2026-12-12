@@ -43,6 +43,8 @@ using System.IO;
 using System.Text;
 using System.Threading;
 using System.Text.RegularExpressions;
+using System.Web.Script.Serialization;
+using System.Collections.Generic;
 public static class $typeName {
     private static readonly bool SupportsAppServer = $supportsAppServerLiteral;
     private static string JsonEscape(string value) {
@@ -59,28 +61,82 @@ public static class $typeName {
                 Console.WriteLine("Run the app server. Transport endpoint: stdio or WebSocket.");
                 return 0;
             }
+            string capture = Environment.GetEnvironmentVariable("CO_REVIEW_TEST_BUILD");
+            JavaScriptSerializer json = new JavaScriptSerializer();
+            if (capture != null) {
+                File.AppendAllText(Path.Combine(capture, "launches"), json.Serialize(new {
+                    args, cache = Environment.GetEnvironmentVariable("PSModuleAnalysisCachePath")
+                }) + "\n");
+                if (File.Exists(Path.Combine(capture,"offline"))) return 3;
+            }
             if (Array.IndexOf(args, "--listen") >= 0) { return 2; }
+            // Do not let the framework hide a BOM on the first JSON-RPC line.
+            var input = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false), false);
+            Console.OutputEncoding = new UTF8Encoding(false);
             bool threadLoaded = false;
+            string thread = "fake-app-thread";
             string line;
-            while ((line = Console.ReadLine()) != null) {
+            while ((line = input.ReadLine()) != null) {
+                if (capture != null) File.AppendAllText(Path.Combine(capture,"rpc"), line + "\n");
+                if (line.Length > 0 && line[0] == '\ufeff') return 4;
                 Match match = Regex.Match(line, "\"id\"\\s*:\\s*(\\d+)");
                 string id = match.Success ? match.Groups[1].Value : "0";
                 if (line.Contains("\"method\":\"initialize\"")) {
                     Console.WriteLine("{\"id\":" + id + ",\"result\":{\"codexHome\":\"fake\",\"platformFamily\":\"windows\",\"platformOs\":\"windows\",\"userAgent\":\"fake\"}}");
+                } else if (line.Contains("\"method\":\"config/read\"")) {
+                    var servers = new Dictionary<string,object>();
+                    foreach (string name in new[] {"test-one","test_two"}) {
+                        bool disabled = Array.IndexOf(args, "mcp_servers."+name+".enabled=false") >= 0;
+                        servers[name] = new { enabled = !disabled || File.Exists(Path.Combine(capture,"ignore-disable")) };
+                    }
+                    if (File.Exists(Path.Combine(capture,"discovery-error"))) {
+                        Console.WriteLine(json.Serialize(new { id, error = new { message="private config detail" } }));
+                    } else {
+                        Console.WriteLine(json.Serialize(new { id, result = new { config = new { mcp_servers=servers } } }));
+                    }
                 } else if (line.Contains("\"method\":\"thread/start\"") || line.Contains("\"method\":\"thread/resume\"")) {
                     threadLoaded = true;
-                    Console.WriteLine("{\"id\":" + id + ",\"result\":{\"thread\":{\"id\":\"fake-app-thread\"}}}");
+                    var rpc = json.Deserialize<Dictionary<string,object>>(line);
+                    var fields = (Dictionary<string,object>)rpc["params"];
+                    if (fields.ContainsKey("threadId")) thread = (string)fields["threadId"];
+                    if (capture != null && File.Exists(Path.Combine(capture,"identity"))) thread = File.ReadAllText(Path.Combine(capture,"identity"));
+                    Console.WriteLine(json.Serialize(new { id, result = new { thread = new { id = thread } } }));
                 } else if (line.Contains("\"method\":\"turn/start\"")) {
                     if (!threadLoaded) {
                         Console.WriteLine("{\"id\":" + id + ",\"error\":{\"message\":\"thread not loaded\"}}");
                         Console.Out.Flush();
                         continue;
                     }
-                    Console.WriteLine("{\"id\":" + id + ",\"result\":{\"turn\":{\"id\":\"fake-app-turn\"}}}");
+                    string turn = Guid.NewGuid().ToString("N");
+                    string reply = "fake app-server reply";
+                    if (capture != null) {
+                        string counter = Path.Combine(capture, "count");
+                        int index = File.Exists(counter) ? Int32.Parse(File.ReadAllText(counter)) : 0;
+                        File.WriteAllText(counter, (index+1).ToString());
+                        string script = Path.Combine(capture, index.ToString());
+                        if (!File.Exists(script)) return 5;
+                        reply = File.ReadAllText(script);
+                        var state = Path.Combine(Path.GetDirectoryName(Environment.GetEnvironmentVariable("PSModuleAnalysisCachePath")), "state.json");
+                        File.Copy(state, script+".state", true);
+                        if (File.Exists(script+".reject")) {
+                            Console.WriteLine(json.Serialize(new { id, error = new { message="unsupported outputSchema" } }));
+                            Console.Out.Flush();
+                            continue;
+                        }
+                        if (File.Exists(script+".edit")) {
+                            string edit = File.ReadAllText(script+".edit");
+                            if (edit == "delete") File.Delete("tracked.txt");
+                            else File.AppendAllText(edit == "new" ? "new.txt" : "tracked.txt", "fake change\n");
+                        }
+                    }
+                    Console.WriteLine(json.Serialize(new { id, result = new { turn = new { id=turn } } }));
                     Console.Out.Flush();
                     Thread.Sleep($SleepMs);
-                    Console.WriteLine("{\"method\":\"item/completed\",\"params\":{\"threadId\":\"fake-app-thread\",\"turnId\":\"fake-app-turn\",\"completedAtMs\":1,\"item\":{\"id\":\"fake-message\",\"type\":\"agentMessage\",\"text\":\"fake app-server reply\"}}}");
-                    Console.WriteLine("{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"fake-app-thread\",\"turn\":{\"id\":\"fake-app-turn\",\"status\":\"completed\",\"items\":[]}}}");
+                    if (capture != null) {
+                        Console.WriteLine(json.Serialize(new { method="item/completed", @params=new { threadId=thread, turnId=turn, item=new { type="agentMessage", text="CO_REVIEW_PROGRESS: working" } } }));
+                    }
+                    Console.WriteLine(json.Serialize(new { method="item/completed", @params=new { threadId=thread, turnId=turn, item=new { id="message", type="agentMessage", phase="final_answer", text=reply } } }));
+                    Console.WriteLine(json.Serialize(new { method="turn/completed", @params=new { threadId=thread, turn=new { id=turn, status="completed" } } }));
                 } else if (line.Contains("\"method\":\"turn/interrupt\"")) {
                     Console.WriteLine("{\"id\":" + id + ",\"result\":{}}");
                 }
@@ -112,13 +168,15 @@ public static class $typeName {
                 break;
             }
         }
-        Console.WriteLine("{\"type\":\"thread.started\",\"thread_id\":\"fake-thread\"}");
+        int resume = Array.IndexOf(args,"resume");
+        string sid = resume >= 0 ? args[resume+1] : "fake-thread";
+        Console.WriteLine("{\"type\":\"thread.started\",\"thread_id\":\"" + JsonEscape(sid) + "\"}");
         return $ExitCode;
     }
 }
 
 "@
-    Add-Type -TypeDefinition $source -OutputAssembly $fakeCodex -OutputType ConsoleApplication
+    Add-Type -TypeDefinition $source -ReferencedAssemblies System,System.Web.Extensions -OutputAssembly $fakeCodex -OutputType ConsoleApplication
     return $fakeCodex
 }
 
@@ -151,7 +209,7 @@ function Test-ArchiveDoesNotEscapePairRoot {
 }
 
 function Test-PurgePairDeletesPairDir {
-    $json = & (Join-Path $Scripts "new-pair.ps1") -NoSpawn -Task "purge test" | Select-Object -Last 1
+    $json = & (Join-Path $Scripts "new-pair.ps1") -NoSpawn -Task "purge test" -CodexBin $suiteFake | Select-Object -Last 1
     $pair = $json | ConvertFrom-Json
     Assert-True (Test-Path $pair.pair_dir) "test pair dir should exist before purge"
 
@@ -378,6 +436,7 @@ function Test-WorkerModes {
         $review = $null
         $reviewExec = [Array]::IndexOf($reviewTurn.Args, "exec")
         Assert-True ($reviewTurn.Args[0] -eq "-a" -and $reviewTurn.Args[1] -eq "never") "approval mode should be a top-level option before exec"
+        Assert-True (($reviewTurn.Args -join " ") -match "-c agents.enabled=false --disable multi_agent --disable multi_agent_v2 exec") "legacy leaf controls"
         Assert-True ($reviewExec -gt 1) "exec should follow top-level options"
         $reviewSandbox = [Array]::IndexOf($reviewTurn.Args, "--sandbox")
         Assert-True ($reviewSandbox -gt $reviewExec -and $reviewTurn.Args[$reviewSandbox + 1] -eq "read-only") "review turns should use the read-only sandbox"
@@ -505,13 +564,13 @@ function Test-CapabilityDiscovery {
     }
     Assert-True $multiAgentOverrideRejected "features.multi_agent should be rejected as a generic override"
 
-    $humanOutput = & (Join-Path $Scripts "get-capabilities.ps1") -ModelsCachePath $fixture | Out-String
+    $humanOutput = & (Join-Path $Scripts "get-capabilities.ps1") -ModelsCachePath $fixture -CodexBin $suiteFake | Out-String
     Assert-True ($humanOutput -match "gpt-test-frontier") "human output should include the frontier model"
     Assert-True ($humanOutput -match "gpt-test-fast") "human output should include the fast model"
     Assert-True ($humanOutput -notmatch "gpt-test-hidden") "human output should exclude hidden models"
     Assert-True ($humanOutput -match "Fan-out tiers" -and $humanOutput -match "xhigh") "human output should include scalable fan-out tiers"
 
-    $capabilities = Get-CodexCapabilities -ModelsCachePath $fixture
+    $capabilities = Get-CodexCapabilities -ModelsCachePath $fixture -CodexBin $suiteFake
     $modelSlugs = @($capabilities.models | ForEach-Object { $_.slug })
     Assert-True ($modelSlugs -contains "gpt-test-frontier") "capabilities should include the frontier model"
     Assert-True ($modelSlugs -contains "gpt-test-fast") "capabilities should include the fast model"
@@ -523,7 +582,7 @@ function Test-CapabilityDiscovery {
     Assert-True ($fanoutTiers[2].workhorses -eq 5 -and $fanoutTiers[2].reviewers -eq 2) "high fan-out should use five workhorses and two reviewers"
     Assert-True ($fanoutTiers[3].workhorses -eq 10 -and $fanoutTiers[3].reviewers -eq 3) "xhigh fan-out should use ten workhorses and three reviewers"
     Assert-True ($capabilities.defaults.fanout_tier -eq "light" -and $capabilities.global_worker_soft_cap -eq 32) "capabilities should advertise light default fan-out and the widened soft cap"
-    $hiddenCapabilities = Get-CodexCapabilities -ModelsCachePath $fixture -IncludeHidden
+    $hiddenCapabilities = Get-CodexCapabilities -ModelsCachePath $fixture -IncludeHidden -CodexBin $suiteFake
     Assert-True (@($hiddenCapabilities.models | ForEach-Object { $_.slug }) -contains "gpt-test-hidden") "IncludeHidden should expose hidden models"
 
     $hiddenFirstCachePath = Join-Path ([System.IO.Path]::GetTempPath()) ("co-review-models-" + [System.Guid]::NewGuid().ToString("N") + ".json")
@@ -552,7 +611,7 @@ function Test-CapabilityDiscovery {
         Remove-Item -LiteralPath $staleCachePath -Force -ErrorAction SilentlyContinue
     }
 
-    $jsonCapabilities = & (Join-Path $Scripts "get-capabilities.ps1") -ModelsCachePath $fixture -Json | ConvertFrom-Json
+    $jsonCapabilities = & (Join-Path $Scripts "get-capabilities.ps1") -ModelsCachePath $fixture -CodexBin $suiteFake -Json | ConvertFrom-Json
     Assert-True (@($jsonCapabilities.models).Count -eq 2) "JSON output should contain the complete visible model list"
 
     $automatic = Resolve-CodexSelection -Capabilities $capabilities -Model "auto" -Reasoning "auto"
@@ -1294,7 +1353,7 @@ function Test-BackwardCompatibility {
     $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("co-review-compat-" + [System.Guid]::NewGuid().ToString("N"))
     $fakeCodex = New-FakeCodex -Directory (Join-Path $tempRoot "fake")
     $pairId = "pair-20000101-000000-cafe"
-    $pairDir = Join-Path (Join-Path $env:USERPROFILE ".cc-codex-pairs") $pairId
+    $pairDir = Join-Path $env:CO_REVIEW_HOME $pairId
     New-Item -ItemType Directory -Path $pairDir -Force | Out-Null
     $legacyMeta = @{
         pair_id=$pairId; created_at="2000-01-01T00:00:00Z"; project_cwd=$RepoRoot; task_hint="legacy"
@@ -1354,7 +1413,415 @@ function Test-BackwardCompatibility {
     }
 }
 
+function Assert-BuildFailure {
+    param([scriptblock]$Action, [string]$Pattern)
+    $errorText = ""
+    try { & $Action | Out-Null } catch { $errorText = $_.Exception.Message }
+    Assert-True ($errorText -match $Pattern) "expected '$Pattern', got '$errorText'"
+}
+
+function Set-BuildScript {
+    param([string[]]$Steps)
+    for ($i = 0; $i -lt $Steps.Count; $i++) {
+        $kind,$edit = $Steps[$i] -split ':',2
+        $path = Join-Path $capture "$i"
+        $text = if ($kind -eq "bad") { "invalid" } else { @{kind=$kind; body="report $i $unicode"} | ConvertTo-Json -Compress }
+        [IO.File]::WriteAllText($path,$text)
+        if ($edit) { [IO.File]::WriteAllText("$path.edit",$edit) }
+    }
+}
+
+function Get-BuildTestState {
+    return Get-Content (Join-Path $pair.pair_dir "state.json") -Encoding UTF8 -Raw | ConvertFrom-Json
+}
+
+function Get-BuildTestRequests {
+    param([string]$Method="turn/start")
+    Get-Content (Join-Path $capture "rpc") -Encoding UTF8 | ForEach-Object { $_ | ConvertFrom-Json } |
+        Where-Object { $_.method -eq $Method } | ForEach-Object { $_.params }
+}
+
+function Invoke-BuildTestAction {
+    param([string]$Type, $Previous, [string]$Expected, [switch]$Refresh)
+    $options = @{ WorkerId=$pair.worker_id; Type=$Type; TimeoutSec=25; AllowErrorReply=$true; RefreshRules=$Refresh }
+    if ($Previous) { $options.InReplyTo=$Previous.id; $options.Message="$Type decision $unicode" }
+    $reply = & "$Scripts\ask-worker.ps1" @options
+    if ($Expected -eq "error") { Assert-True ($reply.type -eq "error") "expected correlated error for $Type" }
+    else {
+        Assert-True ($reply.type -eq "response" -and ($reply.state -eq $Expected -or
+            ($reply.state -eq "checkpoint" -and $reply.checkpoint -eq $Expected))) "expected $Expected for $Type, got $($reply.error) $($reply.state)"
+        Assert-True ((Get-BuildTestState).last_build_reply_id -eq $reply.id) "state must identify the published response"
+    }
+    return $reply
+}
+
+function Invoke-BuildFixture {
+    param([scriptblock]$Scenario, [switch]$NoPair)
+    . (Join-Path $Scripts "common.ps1")
+    . (Join-Path $Scripts "worktrees.ps1")
+    . (Join-Path $Scripts "app-server.ps1")
+    . (Join-Path $Scripts "build.ps1")
+    $root = Join-Path $suiteRoot ([guid]::NewGuid().ToString("N"))
+    $capture = Join-Path $root "capture"
+    $repo = Join-Path $root "source"
+    $taskDir = Join-Path $repo "sub folder"
+    $unicode = [string][char]0x96ea
+    $ruleName = "rules-$unicode.md"
+    $external = Join-Path $root "outside.md"
+    $oldCapture = $env:CO_REVIEW_TEST_BUILD
+    $pair = $null
+    try {
+        New-Item -ItemType Directory -Path $taskDir,$capture -Force | Out-Null
+        $env:CO_REVIEW_TEST_BUILD = $capture
+        $cachePath = Join-Path $env:CODEX_HOME "models_cache.json"
+        $cache = Get-Content (Join-Path $RepoRoot "tests\fixtures\models-cache.json") -Raw | ConvertFrom-Json
+        $cache.models[0].slug = "gpt-6.3-astra"
+        $cache.fetched_at = [DateTimeOffset]::UtcNow.ToString("o")
+        Write-CoReviewJson $cachePath $cache
+        [IO.File]::WriteAllText((Join-Path $taskDir $ruleName),"binding $unicode")
+        [IO.File]::WriteAllText($external,"external rule")
+        [IO.File]::WriteAllText((Join-Path $taskDir "tracked.txt"),"before")
+        & git -C $repo init -q
+        & git -C $repo add -- .
+        & git -C $repo -c user.name=Test -c user.email=test@example.com commit -qm base
+        if ($LASTEXITCODE) { throw "Could not initialize build fixture" }
+        $create = @{ Mode="build"; ProjectCwd=$taskDir; CodexBin=$buildFake; Task="original $unicode"; NoSpawn=$true
+            RulesFile=@($ruleName,$external); AcceptanceCriteria="observable"; OutOfScope="excluded" }
+        if (!$NoPair) {
+            $pair = & "$Scripts\new-worker.ps1" -Name builder @create | ConvertFrom-Json
+            $metaPath = Join-Path $pair.pair_dir "pair.json"
+            $meta = Get-NormalizedPairMetadata $pair.pair_dir
+            $id = $pair.worker_id
+        }
+        & $Scenario
+    } finally {
+        if ($pair -and (Test-Path $pair.pair_dir)) { & "$Scripts\end-pair.ps1" -PairId $pair.worker_id -Delete | Out-Null }
+        $env:CO_REVIEW_TEST_BUILD = $oldCapture
+        if (Test-Path $cachePath) { Remove-Item -LiteralPath $cachePath }
+    }
+}
+
+function Test-BuildDialogue {
+    Invoke-BuildFixture {
+        Set-BuildScript @("question","plan","plan","question:tracked","ready")
+        $firstId = & "$Scripts\send-worker.ps1" -WorkerId $id -Type task
+        $q = & "$Scripts\recv-worker.ps1" -WorkerId $id -InReplyTo $firstId -Wait -UntilFinal -TimeoutSec 25 | ConvertFrom-Json
+        Assert-True ($q.state -eq "question") "first question returned: $($q.error)"
+        $plan = Invoke-BuildTestAction answer $q plan
+        $updated = Invoke-BuildTestAction adjust $plan plan
+        Assert-BuildFailure { & "$Scripts\send.ps1" -PairId $id -Type go -Message go -InReplyTo $plan.id } "Stale"
+        $q2 = Invoke-BuildTestAction go $updated question
+        Assert-True ((Get-BuildTestState).approved_plan.body -eq $updated.content) "latest plan approved"
+        Assert-True ((Get-BuildTestState).phase -eq "implementing") "question suspends implementation"
+        & "$Scripts\end-worker.ps1" -WorkerId $id | Out-Null
+        $ready = Invoke-BuildTestAction answer $q2 ready
+        Assert-True ((Get-BuildTestState).phase -eq "awaiting_review") "ready awaits review"
+        Assert-True ((Get-BuildTestState).completed_turns -eq 5) "five successful inferences"
+        Assert-True ((Get-BuildTestRequests "thread/resume").threadId -ceq "fake-app-thread") "resume same thread"
+        $requests = @(Get-BuildTestRequests)
+        Assert-True ($requests.Count -eq 5) "one execution per accepted request"
+        for ($i=0; $i -lt $requests.Count; $i++) {
+            $r = $requests[$i]
+            $saved = Get-Content "$capture\$i.state" -Raw -Encoding UTF8 | ConvertFrom-Json
+            Assert-True ($saved.codex_thread_id -ceq $r.threadId -and $r.threadId -eq "fake-app-thread") "identity saved before execution"
+            Assert-True ($r.approvalPolicy -eq "never" -and $r.outputSchema.additionalProperties -eq $false -and
+                ($r.outputSchema.required -join ',') -eq "kind,body" -and ($r.outputSchema.properties.kind.enum -join ',') -eq "question,plan,ready,done,blocked") "schema on each turn"
+            if ($i -lt 3) { Assert-True ($r.sandboxPolicy.type -eq "readOnly") "planning read-only" }
+            else {
+                Assert-True ($r.sandboxPolicy.type -eq "workspaceWrite" -and $r.sandboxPolicy.networkAccess -eq $false -and
+                    $r.sandboxPolicy.writableRoots[0] -eq $meta.worktree_path) "implementation sandbox"
+                Assert-True ($r.input[0].text.Contains($updated.content)) "approved plan in envelope"
+            }
+            foreach ($fragment in @("binding $unicode","external rule","original $unicode","observable","excluded",$meta.rules_files[0].sha256)) {
+                Assert-True ($r.input[0].text.Contains($fragment)) "durable context $fragment"
+            }
+        }
+        Assert-True ($requests[4].input[0].text.Contains("adjust decision $unicode") -and $requests[4].input[0].text.Contains($q2.content)) "decisions and question after reconnect"
+        Assert-True ((& git -C $meta.worktree_path rev-parse HEAD) -eq $meta.base_commit) "ready never commits"
+        Assert-BuildFailure { & "$Scripts\send-worker.ps1" -WorkerId $id -Type accept } "not yet available"
+        $launches = @(Get-Content "$capture\launches" -Encoding UTF8 | ForEach-Object { $_ | ConvertFrom-Json })
+        Assert-True ($launches.Count -eq 4) "one config probe and one dedicated builder per listener"
+        foreach ($read in @(Get-BuildTestRequests "config/read")) {
+            Assert-True ($read.cwd -eq $pair.project_cwd) "use effective config at the task directory"
+        }
+        for ($i=0; $i -lt $launches.Count; $i++) {
+            $launch = $launches[$i]
+            $expected = "app-server --stdio -c agents.enabled=false --disable multi_agent --disable multi_agent_v2 " +
+                "--disable apps --disable plugins --disable remote_plugin --disable browser_use --disable browser_use_external " +
+                "--disable computer_use --disable image_generation --disable in_app_browser --disable tool_suggest --disable goals -c web_search=disabled"
+            if ($i % 2) { $expected += " -c mcp_servers.test-one.enabled=false -c mcp_servers.test_two.enabled=false" }
+            Assert-True (($launch.args -join ' ') -ceq $expected) "build disables external tools and exactly the configured servers"
+            Assert-True ($launch.cache -eq (Join-Path $pair.pair_dir "ModuleAnalysisCache")) "redirect module cache"
+        }
+    }
+}
+
+function Test-BuildCreation {
+    Invoke-BuildFixture -NoPair {
+        $create.RulesFile = @()
+        $create.ProjectCwd = $repo
+        $create.NoSpawn = $false
+        Set-BuildScript @("plan")
+        $pair = & "$Scripts\new-worker.ps1" -Name root @create | ConvertFrom-Json
+        try {
+            $plan = Invoke-BuildTestAction task $null plan
+            Assert-True ($pair.project_cwd -eq (Join-Path $env:CO_REVIEW_WORKTREE_HOME $pair.worker_id)) "repository root without rules"
+        } finally { & "$Scripts\end-worker.ps1" -WorkerId $pair.worker_id -Delete | Out-Null }
+    }
+    Invoke-BuildFixture {
+        Assert-True ($meta.codex_model -eq "gpt-6.3-astra" -and $meta.codex_reasoning -eq "high" -and
+            $meta.max_turns -eq 12 -and $meta.codex_timeout_sec -eq 900 -and $meta.max_progress_updates -eq 6 -and
+            $meta.max_changed_lines -eq 200 -and $meta.isolation -eq "worktree") "build defaults"
+        Assert-True ($pair.pair_dir -eq (Join-Path $env:CO_REVIEW_HOME $id) -and
+            $meta.worktree_path -eq (Join-Path $env:CO_REVIEW_WORKTREE_HOME $id)) "isolated roots"
+        Assert-True ($meta.base_commit -eq (& git -C $repo rev-parse HEAD) -and
+            $meta.project_cwd -eq (Join-Path $meta.worktree_path "sub folder")) "pin HEAD and preserve task directory"
+        $lease = Get-WriterLeasePath $meta.worktree_path
+        Assert-True (Test-Path $lease) "lease covers managed root"
+        $meta.transport = "auto"
+        Write-CoReviewJson $metaPath $meta
+        Assert-BuildFailure { & "$Scripts\ensure-pair.ps1" -PairId $id } "Invalid build metadata"
+        $meta.transport = "app-server"
+        $meta.base_commit = "0" * 40
+        Assert-BuildFailure { Assert-CoReviewBuildCheckout $meta $id } "HEAD changed"
+        $meta.base_commit = & git -C $repo rev-parse HEAD
+        $meta.project_cwd = $repo
+        Assert-BuildFailure { Assert-CoReviewBuildCheckout $meta $id } "mismatch"
+        $meta.project_cwd = $pair.project_cwd
+        Write-CoReviewJson $metaPath $meta
+        & "$Scripts\purge-pair.ps1" -PairId $id -Force
+        Assert-True (!(Test-Path $lease)) "purge releases lease"
+    }
+    Invoke-BuildFixture -NoPair {
+        foreach ($extra in @(@{Isolation="shared"},@{Transport="legacy"},@{Search=$true},@{Profile="custom"},
+            @{AddDir=@($root)},@{ConfigOverride=@("other=true")},@{Sandbox="danger-full-access";ConfirmDangerFullAccess=$true})) {
+            Assert-BuildFailure { & "$Scripts\new-pair.ps1" @create @extra } "Build requires"
+        }
+        $create.Task = ""
+        Assert-BuildFailure { & "$Scripts\new-worker.ps1" -Name test @create } "requires -Task"
+        $create.Task = "test"
+        $create.RulesFile = @()
+        [IO.File]::WriteAllText((Join-Path $taskDir "tracked.txt"),"dirty")
+        Assert-BuildFailure { & "$Scripts\new-pair.ps1" @create } "uncommitted"
+        $direct = & "$Scripts\new-pair.ps1" @create -AllowDirtyBase -MaxTurns 0 -MaxProgressUpdates 0 -MaxChangedLines 0 -CodexReasoning xhigh | ConvertFrom-Json
+        $info = Get-NormalizedPairMetadata $direct.pair_dir
+        Assert-True ($info.codex_reasoning -eq "xhigh" -and $info.max_turns -eq 0 -and $info.max_progress_updates -eq 0 -and
+            $info.max_changed_lines -eq 0 -and $info.codex_timeout_sec -eq 900 -and $info.rules_files.Count -eq 0) "low-level explicit zeros and xhigh"
+        Assert-True ((Get-Content (Join-Path $info.project_cwd "tracked.txt")) -eq "before") "dirty source excluded"
+        & "$Scripts\purge-pair.ps1" -PairId $direct.pair_id -Force
+        foreach ($date in @("2000-01-01T00:00:00Z","invalid","")) {
+            $cache.fetched_at = $date
+            Write-CoReviewJson $cachePath $cache
+            Assert-BuildFailure { & "$Scripts\new-pair.ps1" @create } "fresh model cache"
+        }
+        $cache.fetched_at = [DateTimeOffset]::UtcNow.ToString("o")
+        $cache.models[0].visibility = "hide"
+        Write-CoReviewJson $cachePath $cache
+        Assert-BuildFailure { & "$Scripts\new-worker.ps1" -Name test @create } "fresh model cache"
+        Remove-Item -LiteralPath $cachePath
+        Assert-BuildFailure { & "$Scripts\new-pair.ps1" @create } "fresh model cache"
+    }
+}
+
+function Test-BuildProtocol {
+    Invoke-BuildFixture {
+        $meta.max_turns = 3
+        Write-CoReviewJson $metaPath $meta
+        Set-BuildScript @("done","ready","bad","plan")
+        foreach ($expected in @("Unexpected done","Unexpected ready","No turn budget for repair")) {
+            $reply = Invoke-BuildTestAction task $null error
+            Assert-True ($reply.error -match $expected) "expected $expected, got $($reply.error)"
+        }
+        Assert-BuildFailure { & "$Scripts\send-worker.ps1" -WorkerId $id -Type task } "turn limit"
+        Assert-True ((Get-BuildTestState).completed_turns -eq 3 -and @(Get-BuildTestRequests).Count -eq 3) "protocol errors exhaust budget before repair"
+    }
+    Invoke-BuildFixture {
+        Set-BuildScript @("plan","done:tracked")
+        $plan = Invoke-BuildTestAction task $null plan
+        $bad = Invoke-BuildTestAction go $plan error
+        Assert-True ($bad.error -match "Unexpected done" -and !(Get-BuildTestState).last_ready) "invalid writable final never reaches ready"
+        Assert-BuildFailure { & "$Scripts\send.ps1" -PairId $id -Type go -InReplyTo $plan.id -Message go } "requires inspection"
+    }
+    Invoke-BuildFixture {
+        foreach ($options in @(@{Type="answer"},@{Type="task";Queue=$true},@{Type="task";Message="replacement"})) {
+            Assert-BuildFailure { & "$Scripts\send-worker.ps1" -WorkerId $id @options } "Build"
+        }
+        Assert-True ((Get-Item "$($pair.pair_dir)\to-codex.jsonl").Length -eq 0) "rejected actions never append"
+        $forged = @{ id="msg-0001"; type="go"; content="implement"; from="claude" } | ConvertTo-Json -Compress
+        [IO.File]::AppendAllText("$($pair.pair_dir)\to-codex.jsonl",$forged + [Environment]::NewLine)
+        & "$Scripts\ensure-pair.ps1" -PairId $id -Json | Out-Null
+        $bad = & "$Scripts\recv.ps1" -PairId $id -Wait -InReplyTo msg-0001 -TimeoutSec 15 | ConvertFrom-Json
+        Assert-True ($bad.type -eq "error" -and !(Test-Path "$capture\rpc")) "listener validates independently"
+        Set-BuildScript @("done","ready","blocked","plan","blocked","ready")
+        foreach ($kind in @("done","ready")) {
+            $reply = Invoke-BuildTestAction task $null error
+            Assert-True ($reply.error -match "Unexpected $kind" -and (Get-BuildTestState).phase -eq "planning") "premature kind rejected without repair"
+        }
+        $blocked = Invoke-BuildTestAction task $null blocked
+        Assert-BuildFailure { & "$Scripts\send.ps1" -PairId $id -Type task -Message $meta.original_task -InReplyTo $blocked.id } "invalid"
+        $plan = Invoke-BuildTestAction adjust $blocked plan
+        $stop = Invoke-BuildTestAction go $plan blocked
+        Assert-BuildFailure { & "$Scripts\send.ps1" -PairId $id -Type go -Message go -InReplyTo $stop.id } "invalid"
+        $ready = Invoke-BuildTestAction fix $stop ready
+        Assert-True ((Get-BuildTestState).completed_turns -eq 6) "charge premature replies and exclude host rejections"
+    }
+    Invoke-BuildFixture {
+        Set-BuildScript @("plan","bad:tracked","ready")
+        $plan = Invoke-BuildTestAction task $null plan
+        $ready = Invoke-BuildTestAction go $plan ready
+        $turns = @(Get-BuildTestRequests)
+        Assert-True ($turns.Count -eq 3 -and $turns[2].sandboxPolicy.type -eq "readOnly" -and
+            $turns[2].clientUserMessageId -ne $turns[1].clientUserMessageId -and
+            $turns[2].input[0].text.Contains("binding $unicode") -and $turns[2].outputSchema -and
+            (Get-BuildTestState).completed_turns -eq 3) "one format repair preserves candidate"
+    }
+    Invoke-BuildFixture {
+        Set-BuildScript @("bad","bad")
+        $reply = Invoke-BuildTestAction task $null error
+        Assert-True ($reply.error -match "one read-only format repair" -and @(Get-BuildTestRequests).Count -eq 2) "bounded repair"
+        Assert-True ((Get-BuildTestState).completed_turns -eq 2) "charge both malformed inferences"
+        foreach ($text in @('{"kind":"PLAN","body":"x"}','{"kind":"plan","body":1}','[{"kind":"plan","body":"x"}]',
+            '{"kind":"plan","body":"x","other":1}','{"kind":"plan","body":"x","body":"extra"}','{"kind":"plan"}')) {
+            Assert-True ($null -eq (ConvertFrom-BuildReply $text)) "reject malformed $text"
+        }
+    }
+}
+
+function Test-BuildReadOnlyMutation {
+    foreach ($edit in @("tracked","new","delete","repair")) {
+        Invoke-BuildFixture {
+            $index = & git -C $meta.worktree_path rev-parse --path-format=absolute --git-path index
+            $hash = (Get-FileHash -LiteralPath $index).Hash
+            if ($edit -eq "repair") { Set-BuildScript @("bad","plan:new") }
+            else { Set-BuildScript @("plan:$edit") }
+            $reply = Invoke-BuildTestAction task $null error
+            $state = Get-BuildTestState
+            Assert-True ($reply.error -match "changed the candidate tree" -and $state.integrity_error -and !$state.pending_plan) "block $edit on current reply"
+            Assert-True ((Get-FileHash -LiteralPath $index).Hash -eq $hash) "measurement leaves real index unchanged"
+            Assert-True (!!(& git -C $meta.worktree_path --no-optional-locks status --porcelain)) "preserve $edit for inspection"
+            Assert-BuildFailure { & "$Scripts\send-worker.ps1" -WorkerId $id -Type task } "inspection"
+        }
+    }
+}
+
+function Test-BuildRulesRefresh {
+    Invoke-BuildFixture {
+        Set-BuildScript @("plan","question","plan")
+        $plan = Invoke-BuildTestAction task $null plan
+        $q = Invoke-BuildTestAction go $plan question
+        [IO.File]::WriteAllText($external,"updated")
+        Assert-BuildFailure { & "$Scripts\send.ps1" -PairId $id -Type adjust -InReplyTo $q.id -Message adjust -RefreshRules } "invalid"
+        $new = Invoke-BuildTestAction answer $q plan -Refresh
+        Assert-True (!(Get-BuildTestState).approved_plan -and @(Get-BuildTestRequests)[-1].sandboxPolicy.type -eq "readOnly") "answer with changed rules requires fresh approval"
+    }
+    Invoke-BuildFixture {
+        Set-BuildScript @("plan","plan")
+        $plan = Invoke-BuildTestAction task $null plan
+        $old = $meta.rules_files[1].sha256
+        [IO.File]::WriteAllText($external,"x"*65537)
+        Assert-BuildFailure { & "$Scripts\send.ps1" -PairId $id -Type adjust -Message revise -InReplyTo $plan.id -RefreshRules } "64 KiB"
+        Remove-Item -LiteralPath $external
+        Assert-BuildFailure { & "$Scripts\send.ps1" -PairId $id -Type go -Message go -InReplyTo $plan.id } "Missing build rules"
+        [IO.File]::WriteAllText($external,"new checklist")
+        Assert-BuildFailure { & "$Scripts\send.ps1" -PairId $id -Type go -Message go -InReplyTo $plan.id } "rules changed"
+        Assert-BuildFailure { & "$Scripts\send.ps1" -PairId $id -Type go -Message go -InReplyTo $plan.id -RefreshRules } "Use adjust"
+        $new = Invoke-BuildTestAction adjust $plan plan -Refresh
+        $last = @(Get-BuildTestRequests)[-1]
+        Assert-True ($last.input[0].text.Contains("new checklist") -and $last.sandboxPolicy.type -eq "readOnly") "refresh replans"
+        Assert-True ((Get-BuildTestState).effective_rules[1].sha256 -ne $old -and
+            (Get-NormalizedPairMetadata $pair.pair_dir).rules_files[1].sha256 -eq $old) "preserve original hashes"
+    }
+}
+
+function Test-BuildThreadIdentity {
+    foreach ($failure in @("discovery-error","ignore-disable")) {
+        Invoke-BuildFixture {
+            [IO.File]::WriteAllText((Join-Path $capture $failure),"")
+            $reply = Invoke-BuildTestAction task $null error
+            Assert-True ($reply.error -match "MCP discovery" -and $reply.error -notmatch "private config detail") "fail closed without leaking configuration"
+            Assert-True (@(Get-BuildTestRequests "thread/start").Count -eq 0 -and @(Get-BuildTestRequests).Count -eq 0 -and
+                (Get-BuildTestState).completed_turns -eq 0) "unverified tool policy blocks dispatch without charge"
+        }
+    }
+    Invoke-BuildFixture {
+        Set-BuildScript @("plan","ready")
+        [IO.File]::WriteAllText("$capture\identity","")
+        $bad = Invoke-BuildTestAction task $null error
+        Assert-True ($bad.error -match "did not return a thread id" -and !(Test-Path "$capture\count")) "missing initial id prevents execution"
+        [IO.File]::WriteAllText("$capture\identity","custom-id")
+        $plan = Invoke-BuildTestAction task $null plan
+        [IO.File]::WriteAllText("$capture\ignore-disable","")
+        $changed = Invoke-BuildTestAction go $plan error
+        Assert-True ($changed.error -match "MCP discovery" -and (Get-BuildTestState).completed_turns -eq 1) "recheck before reusing a loaded thread"
+        Remove-Item -LiteralPath "$capture\ignore-disable"
+        & "$Scripts\end-worker.ps1" -WorkerId $id | Out-Null
+        [IO.File]::WriteAllText("$capture\identity","CUSTOM-ID")
+        $mismatch = Invoke-BuildTestAction go $plan error
+        Assert-True ($mismatch.error -match "different thread id" -and @(Get-BuildTestRequests).Count -eq 1 -and
+            (Get-BuildTestState).codex_thread_id -ceq "custom-id") "wrong resume id prevents writable turn"
+        Remove-Item -LiteralPath "$capture\identity"
+        $ready = Invoke-BuildTestAction go $plan ready
+        Assert-True ((Get-BuildTestState).codex_thread_id -ceq "custom-id") "successful resume echoes requested id"
+    }
+    Invoke-BuildFixture {
+        [IO.File]::WriteAllText("$capture\offline","")
+        $reply = Invoke-BuildTestAction task $null error
+        Assert-True ($reply.error -match "direct" -and !(Test-Path "$capture\count")) "direct startup failure forbids fallback"
+        Remove-Item -LiteralPath "$capture\offline"
+        Set-BuildScript @("plan")
+        [IO.File]::WriteAllText("$capture\0.reject","")
+        $reply = Invoke-BuildTestAction task $null error
+        Assert-True ($reply.error -match "unsupported outputSchema" -and @(Get-BuildTestRequests).Count -eq 1) "capability error surfaced without retry"
+        Assert-True ((Get-BuildTestState).completed_turns -eq 1) "charge failed turn/start but not startup failure"
+    }
+}
+
+function Test-BuildHostControls {
+    Invoke-BuildFixture -NoPair {
+        $original = [Console]::InputEncoding
+        $client = $null
+        try {
+            [Console]::InputEncoding = [Text.UTF8Encoding]::new($true)
+            $client = Start-CoReviewAppServerClient -CodexBin $buildFake -WorkingDirectory $taskDir -ConnectionMode direct -BuildPairDir $root
+            Assert-True (([IO.File]::ReadAllBytes("$capture\rpc"))[0] -eq 123) "initialize starts with an opening brace"
+            Assert-True ([Console]::InputEncoding.GetPreamble().Length -eq 3) "restore input encoding after launch"
+            $invalid = [Diagnostics.ProcessStartInfo]::new("$root\missing.exe")
+            $invalid.UseShellExecute = $false
+            $invalid.RedirectStandardInput = $true
+            Assert-BuildFailure { Start-CoReviewRedirectedProcess $invalid } ".+"
+            Assert-True ([Console]::InputEncoding.GetPreamble().Length -eq 3) "restore after failed launch"
+        } finally {
+            [Console]::InputEncoding = $original
+            Stop-CoReviewAppServerClient $client
+        }
+        foreach ($key in @("features.multi_agent","features.multi_agent_v2","agents.enabled","agents","features")) {
+            Assert-BuildFailure { Assert-SafeCodexConfigOverrides @("$key=true") } "guarded option"
+        }
+        Assert-True ((Get-CoReviewAppServerBrokerStatePath $buildFake) -match 'broker-leaf-v2-') "old brokers excluded"
+        $file = Join-Path $root "atomic.json"
+        Write-CoReviewJson $file @{nested=@(@{deep=@{body=$unicode}})}
+        $reader = [IO.File]::OpenRead($file)
+        try { Assert-BuildFailure { Write-CoReviewJson $file @{broken=$true} } ".+" }
+        finally { $reader.Dispose() }
+        $value = [IO.File]::ReadAllText($file) | ConvertFrom-Json
+        Assert-True ($value.nested[0].deep.body -ceq $unicode -and !(Test-Path "$file.*.tmp")) "failed replacement preserves nested UTF-8 state"
+    }
+}
+
 $TestGroups = [ordered]@{
+    Build = {
+        $buildFake = New-FakeCodex -Directory (Join-Path $suiteRoot "build fake") -SupportsAppServer
+        Test-BuildDialogue
+        Test-BuildCreation
+        Test-BuildProtocol
+        Test-BuildReadOnlyMutation
+        Test-BuildRulesRefresh
+    }
+    BuildTransport = {
+        $buildFake = New-FakeCodex -Directory (Join-Path $suiteRoot "transport fake") -SupportsAppServer
+        Test-BuildHostControls
+        Test-BuildThreadIdentity
+    }
     BinaryResolution = { Test-CodexBinaryResolution }
     PathSafety = {
         Test-InvalidPairIdsRejected
@@ -1389,15 +1856,28 @@ $TestGroups = [ordered]@{
     BackwardCompatibility = { Test-BackwardCompatibility }
 }
 
-if ($Only) {
-    if (-not $TestGroups.Contains($Only)) {
-        throw "Unknown test group '$Only'. Available groups: $($TestGroups.Keys -join ', ')"
+$suiteRoot = Join-Path $env:TEMP ("co-review-suite-" + [guid]::NewGuid().ToString("N"))
+$savedEnvironment = @{}
+try {
+    foreach ($key in @("CO_REVIEW_HOME","CO_REVIEW_WORKTREE_HOME","USERPROFILE","HOME","CODEX_HOME")) {
+        $savedEnvironment[$key] = [Environment]::GetEnvironmentVariable($key)
+        $directory = New-Item -ItemType Directory -Path (Join-Path $suiteRoot $key) -Force
+        [Environment]::SetEnvironmentVariable($key, $directory.FullName)
     }
-    & $TestGroups[$Only]
-} else {
-    foreach ($group in $TestGroups.GetEnumerator()) {
-        & $group.Value
+    $suiteFake = New-FakeCodex -Directory (Join-Path $suiteRoot "fake")
+    if ($Only) {
+        if (-not $TestGroups.Contains($Only)) {
+            throw "Unknown test group '$Only'. Available groups: $($TestGroups.Keys -join ', ')"
+        }
+        & $TestGroups[$Only]
+    } else {
+        foreach ($group in $TestGroups.GetEnumerator()) {
+            & $group.Value
+        }
     }
+} finally {
+    foreach ($key in $savedEnvironment.Keys) { [Environment]::SetEnvironmentVariable($key, $savedEnvironment[$key]) }
+    Remove-Item -LiteralPath $suiteRoot -Recurse -Force
 }
 
 # All asserts passed if we got here. Clear any non-zero $LASTEXITCODE that leaked

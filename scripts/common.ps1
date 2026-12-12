@@ -1,7 +1,44 @@
 # co-review shared helpers
 
 function Get-CoReviewRoot {
+    if ($env:CO_REVIEW_HOME) { return [IO.Path]::GetFullPath($env:CO_REVIEW_HOME) }
     return (Join-Path -Path $env:USERPROFILE -ChildPath ".cc-codex-pairs")
+}
+
+function Write-CoReviewJson {
+    param([string]$Path, $Value)
+    $temp = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        $json = ConvertTo-Json -InputObject $Value -Depth 30 -ErrorAction Stop
+        [IO.File]::WriteAllText($temp, $json, [Text.UTF8Encoding]::new($false))
+        if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temp, $Path, [NullString]::Value) }
+        else { [IO.File]::Move($temp, $Path) }
+    } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
+}
+
+function Get-CoReviewLeafArguments {
+    return @("-c","agents.enabled=false","--disable","multi_agent","--disable","multi_agent_v2")
+}
+
+function Start-CoReviewRedirectedProcess {
+    param([Diagnostics.ProcessStartInfo]$StartInfo)
+    # .NET Framework constructs StandardInput using Console.InputEncoding at Start.
+    $previous = [Console]::InputEncoding
+    try {
+        [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+        return [Diagnostics.Process]::Start($StartInfo)
+    } finally { [Console]::InputEncoding = $previous }
+}
+
+function Test-CoReviewWriter {
+    param([string]$Mode)
+    return $Mode -in @("workhorse","imagegen","build")
+}
+
+function Get-CoReviewLeaseDirectory {
+    param($Meta)
+    if ($Meta.mode -eq "build") { return $Meta.worktree_path }
+    return $Meta.project_cwd
 }
 
 function Assert-ValidPairId {
@@ -267,7 +304,7 @@ function Get-CodexCapabilities {
     $cacheStale = $false
     if (Test-Path -LiteralPath $cachePath -PathType Leaf) {
         try {
-            $cache = Get-Content -LiteralPath $cachePath -Raw | ConvertFrom-Json -ErrorAction Stop
+            $cache = Get-Content -LiteralPath $cachePath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
             $source = "models-cache"
             if ($null -ne $cache.PSObject.Properties["fetched_at"] -and -not [string]::IsNullOrWhiteSpace([string]$cache.fetched_at)) {
                 $parsedFetchedAt = [DateTimeOffset]::MinValue
@@ -465,12 +502,23 @@ function Resolve-CodexSelection {
 function Resolve-CoReviewRoleSelection {
     param(
         [Parameter(Mandatory=$true)]$Capabilities,
-        [Parameter(Mandatory=$true)][ValidateSet("review", "workhorse", "imagegen")][string]$Mode,
+        [Parameter(Mandatory=$true)][ValidateSet("review", "workhorse", "imagegen", "build")][string]$Mode,
         [string]$Model = "role-default",
         [string]$Reasoning = "role-default",
         [switch]$AllowUnknownModel
     )
 
+    if ($Mode -eq "build") {
+        if ($AllowUnknownModel -or $Model -notin @("role-default","gpt-6.3-astra")) { throw "Build requires gpt-6.3-astra" }
+        if ($Reasoning -eq "role-default") { $Reasoning = "high" }
+        if ($Reasoning -notin @("high","xhigh")) { throw "Build requires high or xhigh reasoning" }
+        if ($Capabilities.source -ne "models-cache" -or !$Capabilities.cache_fetched_at -or
+            [DateTimeOffset]::Parse($Capabilities.cache_fetched_at) -gt [DateTimeOffset]::UtcNow.AddMinutes(5) -or
+            !($Capabilities.models | Where-Object { $_.slug -eq "gpt-6.3-astra" -and $_.visibility -eq "list" })) {
+            throw "Build requires a fresh model cache with visible gpt-6.3-astra"
+        }
+        return Resolve-CodexSelection -Capabilities $Capabilities -Model "gpt-6.3-astra" -Reasoning $Reasoning
+    }
     $requestedModel = $Model
     $requestedReasoning = $Reasoning
     $roleModels = @{
@@ -519,7 +567,7 @@ function Assert-SafeCodexConfigOverrides {
     foreach ($override in $Overrides) {
         if ($override -notmatch '^[A-Za-z0-9_.-]+=.+$') { throw "Invalid Codex config override: $override" }
         $key = ($override -split '=', 2)[0]
-        if ($reserved -contains $key) { throw "Codex config '$key' has a dedicated guarded option" }
+        if ($reserved -contains $key -or $key -in @("features.multi_agent_v2","agents.enabled","features","agents")) { throw "Codex config '$key' has a dedicated guarded option" }
     }
 }
 
@@ -606,8 +654,10 @@ function Get-NormalizedPairMetadata {
     if (-not (Test-Path -LiteralPath $metaPath -PathType Leaf)) {
         throw "pair.json not found at $metaPath"
     }
-    $meta = Get-Content -LiteralPath $metaPath -Raw | ConvertFrom-Json
+    $meta = Get-Content -LiteralPath $metaPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
     $schemaVersion = if ($meta.schema_version -ge 2) { [int]$meta.schema_version } else { 1 }
+    if (($meta.connection_mode -eq "direct" -or $meta.original_task -or $meta.mode -eq "build") -and
+        ($meta.mode -ne "build" -or $schemaVersion -ne 2)) { throw "Inconsistent build mode or metadata version" }
     if ($schemaVersion -eq 1) {
         $meta | Add-Member -NotePropertyName schema_version -NotePropertyValue 1 -Force
         $meta | Add-Member -NotePropertyName worker_name -NotePropertyValue ([string]$meta.pair_id) -Force
@@ -846,6 +896,11 @@ function Start-CoReviewListener {
     )
 
     $meta = Get-NormalizedPairMetadata -PairDir $PairDir
+    if ($meta.mode -eq "build") {
+        . (Join-Path $PSScriptRoot "worktrees.ps1")
+        . (Join-Path $PSScriptRoot "build.ps1")
+        Assert-BuildMetadata $meta $PairId
+    }
     if ([string]::IsNullOrWhiteSpace($WindowMode)) { $WindowMode = [string]$meta.window_mode }
     $processWindowStyle = Resolve-CoReviewWindowStyle -WindowMode $WindowMode
     $projectCwd = [string]$meta.project_cwd
@@ -862,7 +917,7 @@ function Start-CoReviewListener {
     $startParams = @{
         FilePath = "powershell.exe"
         ArgumentList = $argumentString
-        WorkingDirectory = $projectCwd
+        WorkingDirectory = if ($meta.mode -eq "build") { $PairDir } else { $projectCwd }
         WindowStyle = $processWindowStyle
         PassThru = $true
         ErrorAction = "Stop"
@@ -950,7 +1005,7 @@ function Try-AcquireWriterLeaseUnlocked {
     New-Item -ItemType Directory -Path (Split-Path $leasePath -Parent) -Force | Out-Null
     for ($attempt = 0; $attempt -lt 3; $attempt++) {
         if (Test-Path -LiteralPath $leasePath -PathType Leaf) {
-            try { $existing = Get-Content -LiteralPath $leasePath -Raw | ConvertFrom-Json } catch { $existing = $null }
+            try { $existing = Get-Content -LiteralPath $leasePath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $existing = $null }
             if ($null -ne $existing -and [string]$existing.pair_id -eq $PairId) {
                 return [PSCustomObject]@{ acquired = $true; lease_path = $leasePath; owner = $existing }
             }
@@ -1012,7 +1067,7 @@ function Release-WriterLeaseUnlocked {
     if ([string]::IsNullOrWhiteSpace($WorkingDirectory) -or -not (Test-Path -LiteralPath $WorkingDirectory -PathType Container)) { return }
     $leasePath = Get-WriterLeasePath -WorkingDirectory $WorkingDirectory
     if (-not (Test-Path -LiteralPath $leasePath -PathType Leaf)) { return }
-    try { $lease = Get-Content -LiteralPath $leasePath -Raw | ConvertFrom-Json } catch { return }
+    try { $lease = Get-Content -LiteralPath $leasePath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return }
     if ([string]$lease.pair_id -eq $PairId) { Remove-Item -LiteralPath $leasePath -Force -ErrorAction SilentlyContinue }
 }
 

@@ -12,7 +12,7 @@ $result = Invoke-WithCoReviewMutex -Name $mutexName -ScriptBlock {
         return [PSCustomObject]@{ worker_id=$PairId; pair_id=$PairId; status="active"; restarted=$false; listener_pid=$listenerPid; pair_dir=$pairDir }
     }
     if ([int]$meta.max_turns -gt 0 -and (Test-Path -LiteralPath $statePath -PathType Leaf)) {
-        $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+        $state = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json
         $completedTurns = if ($null -ne $state.PSObject.Properties["completed_turns"]) { [int]$state.completed_turns } else { 0 }
         if ($completedTurns -ge [int]$meta.max_turns) {
             throw "Worker $PairId reached its turn limit ($($meta.max_turns)) and has retired. Start a fresh worker for a new responsibility."
@@ -20,8 +20,8 @@ $result = Invoke-WithCoReviewMutex -Name $mutexName -ScriptBlock {
     }
     $leaseAcquired = $false
     try {
-        if ([string]$meta.mode -in @("workhorse", "imagegen")) {
-            Acquire-WriterLease -PairId $PairId -PairDir $pairDir -WorkingDirectory ([string]$meta.project_cwd) | Out-Null
+        if ((Test-CoReviewWriter $meta.mode)) {
+            Acquire-WriterLease -PairId $PairId -PairDir $pairDir -WorkingDirectory (Get-CoReviewLeaseDirectory $meta) | Out-Null
             $leaseAcquired = $true
         }
         Remove-Item -LiteralPath (Join-Path $pairDir "listener.pid") -Force -ErrorAction SilentlyContinue
@@ -29,7 +29,7 @@ $result = Invoke-WithCoReviewMutex -Name $mutexName -ScriptBlock {
         $started = Start-CoReviewListener -PairId $PairId -PairDir $pairDir -WindowMode ([string]$meta.window_mode)
         return [PSCustomObject]@{ worker_id=$PairId; pair_id=$PairId; status="active"; restarted=$true; listener_pid=$started.listener_pid; pair_dir=$pairDir; listener_stdout_log=$started.listener_stdout_log; listener_stderr_log=$started.listener_stderr_log }
     } catch {
-        if ($leaseAcquired) { Release-WriterLease -PairId $PairId -WorkingDirectory ([string]$meta.project_cwd) }
+        if ($leaseAcquired) { Release-WriterLease -PairId $PairId -WorkingDirectory (Get-CoReviewLeaseDirectory $meta) }
         throw
     }
 }

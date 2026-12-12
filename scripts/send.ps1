@@ -3,7 +3,7 @@
 [CmdletBinding(DefaultParameterSetName="Inline")]
 param(
     [Parameter(Mandatory=$true)][string]$PairId,
-    [Parameter(Mandatory=$true, ParameterSetName="Inline")][string]$Message,
+    [Parameter(ParameterSetName="Inline")][string]$Message,
     [string]$Type = "request",
     [Parameter(Mandatory=$true, ParameterSetName="File")][string]$MessageFile,
     [string]$Model = "",
@@ -11,7 +11,8 @@ param(
     [string]$Reasoning = "",
     [int]$TurnTimeoutSec = 0,
     [switch]$Queue,
-    [switch]$NoEnsure
+    [switch]$NoEnsure,
+    [string]$InReplyTo, [switch]$RefreshRules
 )
 
 $ErrorActionPreference = "Stop"
@@ -20,10 +21,18 @@ $ErrorActionPreference = "Stop"
 $pairDir = Get-PairDir -PairId $PairId -MustExist
 
 $meta = Get-NormalizedPairMetadata -PairDir $pairDir
+if ($meta.mode -eq "build") {
+    . (Join-Path $PSScriptRoot "build.ps1")
+    if ($Type -eq "accept") { throw "Build acceptance is not yet available. The candidate guard and host commit are required first." }
+    if ($Queue -or $Model -or $Reasoning) { throw "Build cannot queue or override its model or reasoning" }
+    if ($Type -eq "task" -and !$MessageFile -and !$Message) { $Message = $meta.original_task }
+} elseif ((!$Message -and !$MessageFile) -or $InReplyTo -or $RefreshRules) {
+    throw "Supply Message or MessageFile. InReplyTo and RefreshRules require build mode."
+}
 $statePath = Join-Path $pairDir "state.json"
 if ([int]$meta.max_turns -gt 0 -and (Test-Path -LiteralPath $statePath -PathType Leaf)) {
     try {
-        $turnState = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json -ErrorAction Stop
+        $turnState = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
         $completedTurns = if ($null -ne $turnState.PSObject.Properties["completed_turns"]) { [int]$turnState.completed_turns } else { 0 }
         if ($completedTurns -ge [int]$meta.max_turns) {
             throw "Worker $PairId reached its turn limit ($($meta.max_turns)) and has retired. Start a fresh worker for a new responsibility."
@@ -78,7 +87,7 @@ try {
         $completedTurns = 0
         if (Test-Path -LiteralPath $statePath -PathType Leaf) {
             try {
-                $latestState = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json -ErrorAction Stop
+                $latestState = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
                 if ($null -ne $latestState.PSObject.Properties["completed_turns"]) { $completedTurns = [int]$latestState.completed_turns }
             } catch {}
         }
@@ -109,6 +118,13 @@ try {
     if (-not [string]::IsNullOrWhiteSpace($resolvedModel)) { $msgObj.model = $resolvedModel }
     if (-not [string]::IsNullOrWhiteSpace($resolvedReasoning)) { $msgObj.reasoning = $resolvedReasoning }
     if ($TurnTimeoutSec -gt 0) { $msgObj.turn_timeout_sec = $TurnTimeoutSec }
+    if ($meta.mode -eq "build") {
+        $latestState = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+        $msgObj.in_reply_to = $InReplyTo
+        $msgObj.refresh_rules = [bool]$RefreshRules
+        [void](Get-BuildPhase $meta $latestState $msgObj)
+        [void](Read-BuildRules $meta $latestState $msgObj -Sending)
+    }
     $msg = $msgObj | ConvertTo-Json -Compress -Depth 10
 
     # Append the durable request first. If the following sequence cache write

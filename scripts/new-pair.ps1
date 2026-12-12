@@ -14,7 +14,7 @@ param(
     [ValidateSet("Minimized", "Hidden", "Foreground")][string]$WindowMode = "Minimized",
     [ValidateSet("auto", "app-server", "legacy")][string]$Transport = "auto",
     [ValidatePattern('^$|^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')][string]$OwnerId = "",
-    [ValidateSet("review", "workhorse", "imagegen")][string]$Mode = "review",
+    [ValidateSet("review", "workhorse", "imagegen", "build")][string]$Mode = "review",
     [string]$WorkerName = "",
     [ValidateSet("auto", "shared", "worktree")][string]$Isolation = "shared",
     [ValidateSet("", "read-only", "workspace-write", "danger-full-access")][string]$Sandbox = "",
@@ -24,6 +24,9 @@ param(
     [string[]]$AddDir = @(),
     [switch]$Search,
     [switch]$AllowDirtyBase,
+    [string]$AcceptanceCriteria, [string]$OutOfScope,
+    [string[]]$RulesFile = @(), [string[]]$ForbidPath = @(),
+    [ValidateRange(0, 2147483647)][int]$MaxChangedLines = 200, [switch]$AllowBinary,
     [switch]$NoSpawn,
     [switch]$DryRunListener
 )
@@ -55,10 +58,30 @@ if ($Mode -eq "review" -and $Isolation -eq "worktree") { throw "Review workers d
 $resolvedAddDirs = @()
 foreach ($dir in $AddDir) { $resolvedAddDirs += (Get-CanonicalDirectory -Path $dir) }
 
+if ($Mode -eq "build") {
+    if (!$PSBoundParameters.ContainsKey("MaxTurns")) { $MaxTurns = 12 }
+    if (!$PSBoundParameters.ContainsKey("MaxProgressUpdates")) { $MaxProgressUpdates = 6 }
+    if (!$PSBoundParameters.ContainsKey("CodexTimeoutSec")) { $CodexTimeoutSec = 900 }
+    if (!$PSBoundParameters.ContainsKey("Isolation")) { $Isolation = "auto" }
+    if (!$PSBoundParameters.ContainsKey("CodexModel")) { $CodexModel = "role-default" }
+    if (!$PSBoundParameters.ContainsKey("CodexReasoning")) { $CodexReasoning = "role-default" }
+    if ([string]::IsNullOrWhiteSpace($Task)) { throw "Build requires -Task at creation" }
+    if ($Isolation -eq "shared" -or $Transport -eq "legacy" -or $Sandbox -ne "workspace-write" -or
+        $AddDir.Count -or $Search -or $Profile -or $ConfigOverride.Count -or $DryRunListener -or $CodexTimeoutSec -le 0) {
+        throw "Build requires a managed worktree, direct app-server, phase sandbox and positive timeout. AddDir, Search, Profile, ConfigOverride and dry run are unavailable."
+    }
+    . (Join-Path $PSScriptRoot "build.ps1")
+    . (Join-Path $PSScriptRoot "app-server.ps1")
+    if (!(Test-CoReviewAppServerSupport $CodexBin)) { throw "Build requires Codex app-server support" }
+    $Transport = "app-server"
+    $Isolation = "worktree"
+}
 $requestedCodexModel = $CodexModel
 $requestedCodexReasoning = $CodexReasoning
 $capabilities = Get-CodexCapabilities -CodexBin $CodexBin
-$selection = Resolve-CodexSelection -Capabilities $capabilities -Model $CodexModel -Reasoning $CodexReasoning -AllowUnknownModel
+if ($Mode -eq "build") {
+    $selection = Resolve-CoReviewRoleSelection -Capabilities $capabilities -Mode build -Model $CodexModel -Reasoning $CodexReasoning
+} else { $selection = Resolve-CodexSelection -Capabilities $capabilities -Model $CodexModel -Reasoning $CodexReasoning -AllowUnknownModel }
 $CodexModel = [string]$selection.model
 $CodexReasoning = [string]$selection.reasoning
 
@@ -77,7 +100,7 @@ $lease = $null
 $managedWorktree = $null
 
 try {
-    if ($Mode -in @("workhorse", "imagegen")) {
+    if (Test-CoReviewWriter $Mode) {
         if ($Isolation -eq "worktree") {
             $managedWorktree = New-CoReviewManagedWorktree -PairId $pairId -SourcePath $sourceProjectCwd -AllowDirtyBase:$AllowDirtyBase
             $actualProjectCwd = [string]$managedWorktree.worktree_path
@@ -108,8 +131,7 @@ try {
     [System.IO.File]::WriteAllText((Join-Path $pairDir "to-claude.jsonl"), "", [System.Text.UTF8Encoding]::new($false))
     [System.IO.File]::WriteAllText((Join-Path $pairDir ".inbox.seq"), "0", [System.Text.UTF8Encoding]::new($false))
     [System.IO.File]::WriteAllText((Join-Path $pairDir ".outbox.seq"), "0", [System.Text.UTF8Encoding]::new($false))
-    $state = @{ last_processed = $null; codex_session_id = $null; codex_thread_id = $null; inbox_offset = 0; msg_counter = 0; completed_turns = 0 } | ConvertTo-Json
-    [System.IO.File]::WriteAllText((Join-Path $pairDir "state.json"), $state, [System.Text.UTF8Encoding]::new($false))
+    $state = @{ last_processed = $null; codex_session_id = $null; codex_thread_id = $null; inbox_offset = 0; msg_counter = 0; completed_turns = 0 }
 
     $meta = [ordered]@{
         schema_version = 2
@@ -145,8 +167,28 @@ try {
         worktree_branch = if ($null -ne $managedWorktree) { [string]$managedWorktree.worktree_branch } else { "" }
         source_repo = if ($null -ne $managedWorktree) { [string]$managedWorktree.source_repo } else { "" }
     }
-    $metaJson = $meta | ConvertTo-Json -Depth 10
-    [System.IO.File]::WriteAllText((Join-Path $pairDir "pair.json"), $metaJson, [System.Text.UTF8Encoding]::new($false))
+    if ($Mode -eq "build") {
+        $meta.connection_mode = "direct"
+        $meta.base_commit = $managedWorktree.source_head
+        $meta.task_relative_path = $sourceProjectCwd.Substring($meta.source_repo.Length).TrimStart('\')
+        if (!$meta.task_relative_path) { $meta.task_relative_path = "." }
+        $meta.project_cwd = Get-CanonicalDirectory (Join-Path $actualProjectCwd $meta.task_relative_path)
+        Assert-CoReviewBuildCheckout $meta $pairId
+        $meta.original_task = $Task
+        $meta.acceptance_criteria = $AcceptanceCriteria
+        $meta.out_of_scope = $OutOfScope
+        $meta.max_changed_lines = $MaxChangedLines
+        $meta.forbid_paths = @($ForbidPath)
+        $meta.allow_binary = [bool]$AllowBinary
+        $meta.rules_files = @(Get-BuildRules $meta $RulesFile | Select-Object path,sha256)
+        $state += @{
+            phase="planning"; task_started=$false; pending_plan=$null; approved_plan=$null; writable_request=$null
+            decisions=@(); outstanding_question=$null; blocked=$null; last_build_reply_id=$null
+            effective_rules=$meta.rules_files; last_guard=$null; last_ready=$null; integrity_error=$null
+        }
+    }
+    Write-CoReviewJson (Join-Path $pairDir "state.json") $state
+    Write-CoReviewJson (Join-Path $pairDir "pair.json") $meta
 
     $spawned = $false
     $spawnDetail = "no-spawn (caller passed -NoSpawn)"
@@ -164,7 +206,7 @@ try {
 
     Write-Host "[co-review] Created worker: $WorkerName ($pairId)"
     Write-Host "[co-review] Mode:           $Mode / $Sandbox / $resolvedIsolation"
-    Write-Host "[co-review] Working dir:    $actualProjectCwd"
+    Write-Host "[co-review] Working dir:    $($meta.project_cwd)"
     Write-Host "[co-review] Codex model:    $CodexModel ($CodexReasoning reasoning)"
     Write-Host "[co-review] Window:         $spawnDetail"
     Write-Host ""
@@ -176,7 +218,7 @@ try {
         worker_name = $WorkerName
         owner_id = $OwnerId
         pair_dir = $pairDir
-        project_cwd = $actualProjectCwd
+        project_cwd = $meta.project_cwd
         source_project_cwd = $sourceProjectCwd
         window_spawned = $spawned
         spawn_detail = $spawnDetail

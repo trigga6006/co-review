@@ -12,7 +12,7 @@ $results = @()
 foreach ($dir in @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "pair-*" })) {
     try { $meta = Get-NormalizedPairMetadata -PairDir $dir.FullName } catch { continue }
     if (-not [string]::IsNullOrWhiteSpace($OwnerId) -and [string]$meta.owner_id -ne $OwnerId) { continue }
-    try { $state = Get-Content -LiteralPath (Join-Path $dir.FullName "state.json") -Raw | ConvertFrom-Json } catch { $state = $null }
+    try { $state = Get-Content -LiteralPath (Join-Path $dir.FullName "state.json") -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $state = $null }
     $listenerPid = $null
     $alive = Test-CoReviewListenerAlive -PairDir $dir.FullName -ListenerPid ([ref]$listenerPid)
     $activeTurn = $null
@@ -45,10 +45,10 @@ foreach ($dir in @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction Sile
     }
     $leasePath = $null
     $hasLease = $false
-    if ([string]$meta.mode -in @("workhorse", "imagegen") -and (Test-Path -LiteralPath ([string]$meta.project_cwd) -PathType Container)) {
-        $leasePath = Get-WriterLeasePath -WorkingDirectory ([string]$meta.project_cwd)
+    if ((Test-CoReviewWriter $meta.mode) -and (Test-Path -LiteralPath (Get-CoReviewLeaseDirectory $meta) -PathType Container)) {
+        $leasePath = Get-WriterLeasePath -WorkingDirectory (Get-CoReviewLeaseDirectory $meta)
         if (Test-Path -LiteralPath $leasePath) {
-            try { $lease = Get-Content -LiteralPath $leasePath -Raw | ConvertFrom-Json; $hasLease = ([string]$lease.pair_id -eq $dir.Name) } catch {}
+            try { $lease = Get-Content -LiteralPath $leasePath -Raw -Encoding UTF8 | ConvertFrom-Json; $hasLease = ([string]$lease.pair_id -eq $dir.Name) } catch {}
         }
     }
     $lastActivity = [string]$meta.created_at

@@ -55,7 +55,7 @@ function Get-CoReviewAppServerBrokerStatePath {
     finally { $sha.Dispose() }
     $root = Join-Path (Get-CoReviewRoot) ".app-server"
     New-Item -ItemType Directory -Path $root -Force | Out-Null
-    return (Join-Path $root "broker-$hash.json")
+    return (Join-Path $root "broker-leaf-v2-$hash.json")
 }
 
 function Get-CoReviewFreeTcpPort {
@@ -114,7 +114,7 @@ function Ensure-CoReviewAppServerBroker {
         $brokerRoot = Split-Path $statePath -Parent
         $stdoutLog = Join-Path $brokerRoot "broker-$port.stdout.log"
         $stderrLog = Join-Path $brokerRoot "broker-$port.stderr.log"
-        $arguments = @("app-server", "--listen", $endpoint)
+        $arguments = @("app-server", "--listen", $endpoint) + (Get-CoReviewLeafArguments)
         $argumentString = ($arguments | ForEach-Object { ConvertTo-CoReviewCommandLineArgument -Value $_ }) -join " "
         $process = Start-Process -FilePath $CodexBin -ArgumentList $argumentString -WindowStyle Hidden -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru -ErrorAction Stop
         $state = [ordered]@{
@@ -170,20 +170,33 @@ function Start-CoReviewAppServerProcess {
     param(
         [Parameter(Mandatory=$true)][string]$CodexBin,
         [Parameter(Mandatory=$true)][string]$WorkingDirectory,
-        [ValidateSet("shared", "direct")][string]$ConnectionMode = "shared"
+        [ValidateSet("shared", "direct")][string]$ConnectionMode = "shared",
+        [string]$BuildPairDir,
+        [string[]]$DisabledServers = @()
     )
     $args = if ($ConnectionMode -eq "shared") { @("app-server", "proxy") } else { @("app-server", "--stdio") }
+    if ($ConnectionMode -eq "direct") { $args += Get-CoReviewLeafArguments }
+    if ($BuildPairDir) {
+        foreach ($feature in @("apps","plugins","remote_plugin","browser_use","browser_use_external",
+                "computer_use","image_generation","in_app_browser","tool_suggest","goals")) {
+            $args += @("--disable", $feature)
+        }
+        $args += @("-c","web_search=disabled")
+        foreach ($name in $DisabledServers) { $args += @("-c","mcp_servers.$name.enabled=false") }
+    }
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $CodexBin
     $psi.Arguments = ($args | ForEach-Object { ConvertTo-CoReviewCommandLineArgument -Value $_ }) -join " "
     $psi.WorkingDirectory = $WorkingDirectory
+    if ($BuildPairDir) { $psi.EnvironmentVariables["PSModuleAnalysisCachePath"] = Join-Path $BuildPairDir "ModuleAnalysisCache" }
+    $psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
     # App-server diagnostics go to the listener's own detached stderr log.
     $psi.RedirectStandardError = $false
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
-    return [System.Diagnostics.Process]::Start($psi)
+    return Start-CoReviewRedirectedProcess $psi
 }
 
 function Write-CoReviewAppServerMessage {
@@ -283,12 +296,48 @@ function Initialize-CoReviewAppServerClient {
     Write-CoReviewAppServerMessage -Client $Client -Message ([ordered]@{ method="initialized" })
 }
 
+function Get-CoReviewBuildServers {
+    param($Client, [string]$WorkingDirectory, [switch]$VerifyDisabled)
+    # Read the merged config for this cwd. Never include its contents in an error or log.
+    try {
+        $result = Invoke-CoReviewAppServerRequest $Client "config/read" @{cwd=$WorkingDirectory; includeLayers=$true}
+        $servers = $result.config.mcp_servers
+        if ($servers -isnot [pscustomobject]) {
+            # An omitted table is valid only if the config layers confirm there are no definitions.
+            if ($result.config -isnot [pscustomobject] -or $result.config.PSObject.Properties["mcp_servers"] -or
+                $result.layers -isnot [array] -or !$result.layers.Count) { throw "Missing server table" }
+            foreach ($layer in $result.layers) {
+                if ($layer.config -isnot [pscustomobject] -or $layer.config.PSObject.Properties["mcp_servers"]) { throw "Incomplete server table" }
+            }
+            return
+        }
+        foreach ($entry in $servers.PSObject.Properties) {
+            if ($entry.Name -cnotmatch '^[a-zA-Z0-9_-]+$' -or $entry.Value -isnot [pscustomobject]) { throw "Invalid server" }
+            if ($VerifyDisabled -and ($entry.Value.enabled -isnot [bool] -or $entry.Value.enabled)) { throw "Active server" }
+            $entry.Name
+        }
+    } catch { throw "Build MCP discovery or disable verification failed (config/read). Refusing dispatch." }
+}
+
 function Start-CoReviewAppServerClient {
     param(
         [Parameter(Mandatory=$true)][string]$CodexBin,
         [Parameter(Mandatory=$true)][string]$WorkingDirectory,
-        [ValidateSet("auto", "shared", "direct")][string]$ConnectionMode = "auto"
+        [ValidateSet("auto", "shared", "direct")][string]$ConnectionMode = "auto",
+        [string]$BuildPairDir
     )
+    $disabledServers = @()
+    if ($BuildPairDir) {
+        if ($ConnectionMode -ne "direct") { throw "Build requires direct app-server" }
+        # Discovery never opens a thread. Only the second process may receive a prompt.
+        $probe = [pscustomobject]@{ process=$null; transport_kind="stdio"; next_request_id=0L }
+        try {
+            $probe.process = Start-CoReviewAppServerProcess $CodexBin $WorkingDirectory direct $BuildPairDir
+            Initialize-CoReviewAppServerClient $probe
+            $disabledServers = @(Get-CoReviewBuildServers $probe $WorkingDirectory)
+        } catch { throw "Build direct app-server MCP discovery failed. Refusing dispatch." }
+        finally { Stop-CoReviewAppServerClient $probe }
+    }
     $modes = if ($ConnectionMode -eq "auto") { @("shared", "direct") } else { @($ConnectionMode) }
     $failures = New-Object System.Collections.Generic.List[string]
     foreach ($mode in $modes) {
@@ -300,10 +349,11 @@ function Start-CoReviewAppServerClient {
                 $socket = Connect-CoReviewAppServerWebSocket -Endpoint ([string]$broker.endpoint) -TimeoutSec 10
                 $client = [PSCustomObject]@{ process=$null; websocket=$socket; transport_kind="websocket"; endpoint=[string]$broker.endpoint; next_request_id=0L; connection_mode=$mode; codex_bin=$CodexBin }
             } else {
-                $process = Start-CoReviewAppServerProcess -CodexBin $CodexBin -WorkingDirectory $WorkingDirectory -ConnectionMode "direct"
+                $process = Start-CoReviewAppServerProcess -CodexBin $CodexBin -WorkingDirectory $WorkingDirectory -ConnectionMode "direct" -BuildPairDir $BuildPairDir -DisabledServers $disabledServers
                 $client = [PSCustomObject]@{ process=$process; websocket=$null; transport_kind="stdio"; endpoint=""; next_request_id=0L; connection_mode=$mode; codex_bin=$CodexBin }
             }
             Initialize-CoReviewAppServerClient -Client $client
+            if ($BuildPairDir) { [void](Get-CoReviewBuildServers $client $WorkingDirectory -VerifyDisabled) }
             return $client
         } catch {
             $failures.Add("$mode`: $($_.Exception.Message)") | Out-Null
@@ -369,7 +419,10 @@ function Open-CoReviewAppServerThread {
         $result = Invoke-CoReviewAppServerRequest -Client $Client -Method "thread/resume" -Params $params -TimeoutSec 60
     }
     $threadId = [string]$result.thread.id
-    if ([string]::IsNullOrWhiteSpace($threadId)) { throw "Codex app-server did not return a thread id" }
+    if ($result.thread.id -isnot [string] -or [string]::IsNullOrWhiteSpace($threadId)) { throw "Codex app-server did not return a thread id" }
+    if ($ExistingThreadId -and ![string]::Equals($ExistingThreadId, $threadId, [StringComparison]::Ordinal)) {
+        throw "Codex app-server thread/resume returned a different thread id"
+    }
     return $threadId
 }
 
@@ -407,7 +460,8 @@ function Invoke-CoReviewAppServerTurn {
         [string]$Reasoning = "",
         [int]$TimeoutSec = 1800,
         [int]$MaxProgressUpdates = 0,
-        [int]$ProgressMinIntervalSec = 30
+        [int]$ProgressMinIntervalSec = 30,
+        $BuildPolicy, $OutputSchema, [switch]$Repair, [scriptblock]$OnDispatched
     )
     $params = [ordered]@{
         threadId = $ThreadId
@@ -417,6 +471,11 @@ function Invoke-CoReviewAppServerTurn {
         clientUserMessageId = "$PairId-$MessageId"
     }
     if (-not [string]::IsNullOrWhiteSpace($Model) -and $Model -notin @("auto", "configured-default")) { $params.model = $Model }
+    if ($BuildPolicy) {
+        $params.sandboxPolicy = $BuildPolicy
+        $params.outputSchema = $OutputSchema
+        if ($Repair) { $params.clientUserMessageId += "-repair" }
+    }
     if (-not [string]::IsNullOrWhiteSpace($Reasoning) -and $Reasoning -ne "auto") { $params.effort = $Reasoning }
 
     $Client.next_request_id = [long]$Client.next_request_id + 1
@@ -431,6 +490,7 @@ function Invoke-CoReviewAppServerTurn {
     # Establish the no-replay marker before turn/start can begin executing.
     [System.IO.File]::WriteAllText($ActiveTurnFile, ($active | ConvertTo-Json -Depth 8), [System.Text.UTF8Encoding]::new($false))
     Write-CoReviewAppServerMessage -Client $Client -Message ([ordered]@{ id=$requestId; method="turn/start"; params=$params })
+    if ($OnDispatched) { & $OnDispatched }
 
     $deadline = [DateTimeOffset]::Now.AddSeconds($TimeoutSec)
     $turnId = ""
@@ -479,12 +539,17 @@ function Invoke-CoReviewAppServerTurn {
             continue
         }
         $method = [string]$message.method
+        if ($BuildPolicy -and $method -in @("item/agentMessage/delta","item/completed","turn/completed")) {
+            $eventTurn = if ($method -eq "turn/completed") { $message.params.turn.id } else { $message.params.turnId }
+            if (!$turnId -or $message.params.threadId -cne $ThreadId -or $eventTurn -cne $turnId) { continue }
+        }
         if ($method -eq "item/agentMessage/delta" -and [string]$message.params.threadId -eq $ThreadId -and ([string]::IsNullOrWhiteSpace($turnId) -or [string]$message.params.turnId -eq $turnId)) {
             $itemId = [string]$message.params.itemId
             if (-not $deltaByItem.ContainsKey($itemId)) { $deltaByItem[$itemId] = New-Object System.Text.StringBuilder }
             [void]$deltaByItem[$itemId].Append([string]$message.params.delta)
         } elseif ($method -eq "item/completed" -and [string]$message.params.threadId -eq $ThreadId -and [string]$message.params.turnId -eq $turnId) {
             $item = $message.params.item
+            if ($BuildPolicy -and $item.phase -eq "commentary" -and [string]$item.text -notmatch '^\s*CO_REVIEW_PROGRESS:') { continue }
             if ([string]$item.type -eq "agentMessage") {
                 $text = [string]$item.text
                 if ([string]::IsNullOrWhiteSpace($text) -and $deltaByItem.ContainsKey([string]$item.id)) { $text = $deltaByItem[[string]$item.id].ToString() }
@@ -500,7 +565,7 @@ function Invoke-CoReviewAppServerTurn {
                             $lastProgress = $now
                         }
                     }
-                } elseif (-not [string]::IsNullOrWhiteSpace($text)) { $lastAgentMessage = $text }
+                } elseif ($BuildPolicy -or -not [string]::IsNullOrWhiteSpace($text)) { $lastAgentMessage = $text }
             }
         } elseif ($method -eq "turn/completed" -and [string]$message.params.threadId -eq $ThreadId -and [string]$message.params.turn.id -eq $turnId) {
             $status = [string]$message.params.turn.status
@@ -509,7 +574,7 @@ function Invoke-CoReviewAppServerTurn {
                 if ([string]::IsNullOrWhiteSpace($detail)) { $detail = "turn status: $status" }
                 throw "Codex app-server turn failed: $detail"
             }
-            if ([string]::IsNullOrWhiteSpace($lastAgentMessage)) {
+            if (!$BuildPolicy -and [string]::IsNullOrWhiteSpace($lastAgentMessage)) {
                 foreach ($item in @($message.params.turn.items)) {
                     if ([string]$item.type -eq "agentMessage" -and -not [string]::IsNullOrWhiteSpace([string]$item.text)) { $lastAgentMessage = [string]$item.text }
                 }
