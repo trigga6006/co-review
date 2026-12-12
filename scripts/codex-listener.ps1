@@ -785,7 +785,7 @@ function Publish-BuildAcceptance {
         $body = if ($result) { $intent.body } else { "" }
         [void](Append-Reply (New-TerminalReply $a.request_id $body $State.integrity_error $intent.reply_id $result))
     }
-    Remove-Item -LiteralPath $activeTurnFile -Force -ErrorAction SilentlyContinue
+    if (Test-Path $activeTurnFile) { Invoke-CoReviewFileRetry { Remove-Item -LiteralPath $activeTurnFile -Force -ErrorAction Stop } }
 }
 
 # Main loop
@@ -800,6 +800,16 @@ $interrupted = if (Test-Path $activeTurnFile) {
     $marker = Get-Content $activeTurnFile -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
     if (!$marker.message_id) { throw "Invalid active marker" }
     $marker
+}
+# A clean read-only restart only needs to verify the saved terminal at its publication offset.
+if (!$writer -and !$interrupted -and $saved.pending_terminal -and $null -ne $saved.terminal_offset) {
+    $tail = Read-CoReviewJsonlTail $toClaude $saved.terminal_offset
+    $last = $tail.records[0].value
+    if ($tail.records.Count -eq 1 -and $tail.next_offset -eq $tail.file_length -and
+        $last.id -ceq $saved.pending_terminal.id -and $last.in_reply_to -ceq $saved.last_processed -and
+        $last.in_reply_to -ceq $saved.pending_terminal.in_reply_to -and
+        $last.type -ceq $saved.pending_terminal.type -and $last.content -ceq $saved.pending_terminal.content -and
+        $last.error -ceq $saved.pending_terminal.error) { $saved.pending_terminal = $null }
 }
 if ($writer -or $saved.pending_terminal -or $interrupted) {
     $journal = Invoke-WithCoReviewMutex "Global\co-review-$PairId-send" {
@@ -894,7 +904,7 @@ if (Test-Path -LiteralPath $activeTurnFile -PathType Leaf) {
         $preserveInterruptedMarker = $true
         Write-Log "Could not recover stale active turn: $($_.Exception.Message)"
     } finally {
-        if (-not $preserveInterruptedMarker) { Remove-Item -LiteralPath $activeTurnFile -Force -ErrorAction Stop }
+        if (-not $preserveInterruptedMarker) { Invoke-CoReviewFileRetry { Remove-Item -LiteralPath $activeTurnFile -Force -ErrorAction Stop } }
     }
     if ($preserveInterruptedMarker) {
         Write-Host "[co-review] FATAL: turn recovery is unconfirmed; preserving recovery state and exiting." -ForegroundColor Red
@@ -1001,7 +1011,9 @@ while ($true) {
                 if ($activeTransport -eq "app-server") {
                     if (-not (Test-CoReviewAppServerClientAlive -Client $script:appServerClient)) {
                         try {
-                            $script:appServerClient = Start-CoReviewAppServerClient -CodexBin $CodexBin -WorkingDirectory $workDir -ConnectionMode "auto"
+                            # Reuse a review thread's successful stdio route before probing a broker again.
+                            $direct = $workerMode -eq "review" -and $state.codex_thread_id -and $state.codex_connection_mode -eq "direct"
+                            $script:appServerClient = Start-CoReviewAppServerClient -CodexBin $CodexBin -WorkingDirectory $workDir -ConnectionMode "auto" -PreferDirect:$direct
                             $script:appServerLoadedThreadId = ""
                             Write-Log "Connected to Codex app-server ($($script:appServerClient.connection_mode))"
                         } catch {
@@ -1115,6 +1127,10 @@ while ($true) {
         if ($capturedThreadId) {
             $state | Add-Member -NotePropertyName codex_thread_id -NotePropertyValue $capturedThreadId -Force
         }
+        if ($workerMode -eq "review" -and !$terminalError -and $script:appServerClient -and $state.codex_thread_id) {
+            $state | Add-Member codex_connection_mode $script:appServerClient.connection_mode -Force
+        }
+        if (!$writer) { $state | Add-Member terminal_offset (Get-Item $toClaude).Length -Force }
         $record = New-TerminalReply $msg.id $terminalContent $terminalError $replyId $buildResult
         $state | Add-Member pending_terminal $record -Force
         Save-State $state
@@ -1124,7 +1140,7 @@ while ($true) {
             Write-Host "<<< Replied as $rid ($($terminalContent.Length) chars)" -ForegroundColor Magenta
             Write-Log "Replied $rid for $($msg.id)"
         }
-        if (Test-Path $activeTurnFile) { Remove-Item -LiteralPath $activeTurnFile -Force -ErrorAction Stop }
+        if (Test-Path $activeTurnFile) { Invoke-CoReviewFileRetry { Remove-Item -LiteralPath $activeTurnFile -Force -ErrorAction Stop } }
         Remove-Item -LiteralPath $cancelMarker -Force -ErrorAction SilentlyContinue
         $lastActivityAt = [DateTimeOffset]::Now
         if ($maxTurns -gt 0 -and [int]$state.completed_turns -ge $maxTurns -and $state.phase -ne "awaiting_review") {

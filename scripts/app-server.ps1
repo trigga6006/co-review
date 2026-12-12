@@ -331,7 +331,7 @@ function Start-CoReviewAppServerClient {
         [Parameter(Mandatory=$true)][string]$CodexBin,
         [Parameter(Mandatory=$true)][string]$WorkingDirectory,
         [ValidateSet("auto", "shared", "direct")][string]$ConnectionMode = "auto",
-        [string]$BuildPairDir
+        [string]$BuildPairDir, [switch]$PreferDirect
     )
     $disabledServers = @()
     if ($BuildPairDir) {
@@ -346,6 +346,7 @@ function Start-CoReviewAppServerClient {
         finally { Stop-CoReviewAppServerClient $probe }
     }
     $modes = if ($ConnectionMode -eq "auto") { @("shared", "direct") } else { @($ConnectionMode) }
+    if ($PreferDirect -and $ConnectionMode -eq "auto") { $modes = @("direct","shared") }
     $failures = New-Object System.Collections.Generic.List[string]
     foreach ($mode in $modes) {
         $process = $null

@@ -33,8 +33,8 @@ Invoke-WithCoReviewMutex -Name $mutexName -ScriptBlock {
     Signal-CoReviewChannel -PairId $PairId -Channel "inbox"
     $activePath = Join-Path $pairDir "active-turn.json"
     $cancellationUnconfirmed = $false
+    $active = $null
     if (Test-Path -LiteralPath $activePath -PathType Leaf) {
-        $active = $null
         try {
             $active = Get-Content -LiteralPath $activePath -Raw | ConvertFrom-Json
             $cancelResult = & (Join-Path $PSScriptRoot "cancel-worker.ps1") -WorkerId $PairId -MessageId ([string]$active.message_id) -Json | ConvertFrom-Json
@@ -46,8 +46,16 @@ Invoke-WithCoReviewMutex -Name $mutexName -ScriptBlock {
             Write-Warning "Could not stop active Codex turn cleanly: $($_.Exception.Message)"
         }
     }
+    # Allow two 5s tree stops, 5s for server exit and 15s for CIM, Git and publication.
+    # A commit already in progress has its own 60s timeout. Do not poll CIM during teardown.
+    $cleanupSeconds = if ($active.phase -eq "committing") { 90 } else { 30 }
+    $cleanup = [Diagnostics.Stopwatch]::StartNew()
+    while (($cancellationUnconfirmed -or (Test-CoReviewWriter $meta.mode)) -and
+        (Test-Path $activePath) -and (Test-Path "$pairDir\listener.pid") -and $cleanup.Elapsed.TotalSeconds -lt $cleanupSeconds) {
+        Start-Sleep -Milliseconds 100
+    }
     $listenerPid = $null
-    $deadline = (Get-Date).AddSeconds(5)
+    $deadline = (Get-Date).AddSeconds([Math]::Min(5.0, $cleanupSeconds - $cleanup.Elapsed.TotalSeconds))
     while ((Get-Date) -lt $deadline -and (Test-CoReviewListenerAlive -PairDir $pairDir -ListenerPid ([ref]$listenerPid))) { Start-Sleep -Milliseconds 200 }
     $listenerStillAlive = Test-CoReviewListenerAlive -PairDir $pairDir -ListenerPid ([ref]$listenerPid)
     if (($cancellationUnconfirmed -or (Test-CoReviewWriter $meta.mode)) -and (Test-Path $activePath)) {

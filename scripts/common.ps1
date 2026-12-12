@@ -5,6 +5,18 @@ function Get-CoReviewRoot {
     return (Join-Path -Path $env:USERPROFILE -ChildPath ".cc-codex-pairs")
 }
 
+# Ordinary readers can deny delete sharing during both atomic replacement and cleanup.
+function Invoke-CoReviewFileRetry {
+    param([scriptblock]$Operation)
+    for ($retry=0; ; $retry++) {
+        try { & $Operation; return }
+        catch [IO.IOException], [UnauthorizedAccessException] {
+            if ($retry -ge 40) { throw }
+            Start-Sleep -Milliseconds 50
+        }
+    }
+}
+
 function Write-CoReviewJson {
     param([string]$Path, $Value)
     $ErrorActionPreference = "Stop"
@@ -12,16 +24,9 @@ function Write-CoReviewJson {
     try {
         $json = ConvertTo-Json -InputObject $Value -Depth 30 -ErrorAction Stop
         [IO.File]::WriteAllText($temp, $json, [Text.UTF8Encoding]::new($false))
-        for ($retry=0; ; $retry++) {
-            try {
-                if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temp, $Path, [NullString]::Value) }
-                else { [IO.File]::Move($temp, $Path) }
-                break
-            } catch [IO.IOException], [UnauthorizedAccessException] {
-                # Ordinary readers may temporarily deny delete sharing on Windows.
-                if ($retry -ge 40) { throw }
-                Start-Sleep -Milliseconds 50
-            }
+        Invoke-CoReviewFileRetry {
+            if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temp, $Path, [NullString]::Value) }
+            else { [IO.File]::Move($temp, $Path) }
         }
     } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
 }
@@ -940,46 +945,48 @@ function ConvertTo-CoReviewCommandLineArgument {
 
 function Stop-CoReviewProcessTree {
     param([Parameter(Mandatory=$true)][int]$ProcessId, [int]$TimeoutSec = 5)
-    if ($null -eq (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue)) { return }
-
-    $snapshot = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
-    $treeIds = New-Object System.Collections.Generic.List[int]
-    $pending = New-Object System.Collections.Generic.Queue[int]
-    $pending.Enqueue($ProcessId)
-    while ($pending.Count -gt 0) {
-        $parentId = $pending.Dequeue()
-        foreach ($child in @($snapshot | Where-Object { $_.ParentProcessId -eq $parentId })) {
-            $childId = [int]$child.ProcessId
-            if (-not $treeIds.Contains($childId)) {
-                $treeIds.Add($childId)
-                $pending.Enqueue($childId)
+    $root = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+    if (!$root) { return }
+    # Windows reuses PIDs, including the parent IDs reported for surviving children.
+    # Keep handles through confirmation. Never retry a kill against a bare PID.
+    $tree = [Collections.Generic.List[Diagnostics.Process]]::new()
+    $tree.Add($root)
+    try {
+        if (!$root.Handle) {
+            if ($root.HasExited) { return }
+            throw "Could not stop process tree rooted at PID $ProcessId"
+        }
+        $useNativeTree = $true
+        $snapshot = Get-CimInstance Win32_Process -Property ParentProcessId,ProcessId,CreationDate -ErrorAction Stop
+        for ($i=0; $i -lt $tree.Count; $i++) {
+            $parent = $tree[$i]
+            foreach ($row in $snapshot) {
+                if ($row.ParentProcessId -ne $parent.Id) { continue }
+                if ($row.CreationDate -lt $parent.StartTime.AddTicks(-9)) { $useNativeTree = $false; continue }
+                $child = Get-Process -Id $row.ProcessId -ErrorAction SilentlyContinue
+                if (!$child) { continue }
+                # CIM truncates process creation times to microseconds.
+                if (!$child.Handle -or [Math]::Abs(($child.StartTime - $row.CreationDate).Ticks) -ge 10) {
+                    $useNativeTree = $false
+                    $child.Dispose()
+                    continue
+                }
+                $tree.Add($child)
             }
         }
-    }
-    $treeIds.Add($ProcessId)
-
-    $taskkillExitCode = 1
-    try {
-        & taskkill.exe /PID $ProcessId /T /F 2>$null | Out-Null
-        $taskkillExitCode = $LASTEXITCODE
-    } catch {
-        # The process can exit between the initial liveness check and taskkill.
-        # The explicit remaining-process check below is authoritative.
-        $taskkillExitCode = 1
-    }
-    $remainingIds = @($treeIds | Where-Object { $null -ne (Get-Process -Id $_ -ErrorAction SilentlyContinue) })
-    if ($taskkillExitCode -ne 0 -or $remainingIds.Count -gt 0) {
-        $killIds = @($treeIds.ToArray())
-        [Array]::Reverse($killIds)
-        foreach ($id in $killIds) {
-            Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        if ($useNativeTree -and !$root.HasExited) {
+            try { & taskkill.exe /PID $ProcessId /T /F 2>$null | Out-Null } catch {}
         }
-    }
-    foreach ($id in $treeIds) { Wait-Process -Id $id -Timeout $TimeoutSec -ErrorAction SilentlyContinue }
-    $remainingIds = @($treeIds | Where-Object { $null -ne (Get-Process -Id $_ -ErrorAction SilentlyContinue) })
-    if ($remainingIds.Count -gt 0) {
-        throw "Could not stop process tree rooted at PID $ProcessId; remaining PIDs: $($remainingIds -join ', ')"
-    }
+        foreach ($process in $tree) {
+            if (!$process.HasExited) { try { $process.Kill() } catch {} }
+        }
+        foreach ($process in $tree) {
+            if (!$process.WaitForExit([int][Math]::Max(0L,$TimeoutSec * 1000L - $watch.ElapsedMilliseconds))) {
+                throw "Could not stop process tree rooted at PID $ProcessId; remaining PID: $($process.Id)"
+            }
+        }
+    } finally { foreach ($process in $tree) { $process.Dispose() } }
 }
 
 function Start-CoReviewListener {

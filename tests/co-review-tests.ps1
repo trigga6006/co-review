@@ -2254,6 +2254,64 @@ $TestGroups = [ordered]@{
             Assert-BuildFailure { New-BuildPreparation $w "$root\hook" $a -TimeoutSec 1 } "timed out"
         }
     }
+    ListenerCleanup = {
+        . "$Scripts\common.ps1"
+        $marker = Join-Path $suiteRoot "active-turn.json"
+        Write-CoReviewJson $marker @{phase="stopped"}
+        $reader = [IO.File]::Open($marker,"Open","Read","ReadWrite")
+        $release = [PowerShell]::Create()
+        try {
+            [void]$release.AddScript('param($file) Start-Sleep -Milliseconds 300; $file.Dispose()').AddArgument($reader)
+            $pending = $release.BeginInvoke()
+            Invoke-CoReviewFileRetry { Remove-Item -LiteralPath $marker -Force -ErrorAction Stop }
+            $release.EndInvoke($pending)
+            Assert-True (!(Test-Path $marker)) "remove stopped marker after reader releases"
+        } finally { $reader.Dispose(); $release.Dispose() }
+
+        $fake = New-FakeCodex -Directory "$suiteRoot\pid" -SleepMs 30000
+        $older = Start-Process $fake -WindowStyle Hidden -PassThru
+        try {
+            $target = Start-Process $fake -WindowStyle Hidden -PassThru
+            # Simulate an older process whose recorded parent ID has since been reused.
+            function Get-CimInstance { [pscustomobject]@{ProcessId=$older.Id; ParentProcessId=$target.Id; CreationDate=$older.StartTime} }
+            Stop-CoReviewProcessTree $target.Id
+            Assert-True ($target.HasExited -and !$older.HasExited) "stale parent PID does not confer ownership"
+        } finally {
+            foreach ($proc in $target,$older) { if ($proc) { if (!$proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }; $proc.Dispose() } }
+        }
+    }
+    BuildShutdown = {
+        $buildFake = New-FakeCodex -Directory "$suiteRoot\shutdown" -SupportsAppServer
+        Invoke-BuildFixture {
+            Set-BuildScript @("plan","ready:hang")
+            $plan = Invoke-BuildTestAction task $null plan
+            $sent = & "$Scripts\send-worker.ps1" -WorkerId $id -Type go -InReplyTo $plan.id -Message go -TurnTimeoutSec 15
+            for ($i=0; $i -lt 100 -and !(Test-Path "$capture\1.pids"); $i++) { Start-Sleep -Milliseconds 100 }
+            Assert-True (Test-Path "$capture\1.pids") "writable turn started"
+            # Slow just the first index refresh after cancellation, outside the candidate.
+            $hook = 'if mkdir "$CO_REVIEW_TEST_BUILD/delayed" 2>/dev/null; then sleep 6; fi'
+            [IO.File]::WriteAllText("$repo\.git\hooks\post-index-change","#!/bin/sh`n$hook`n")
+            & "$Scripts\end-worker.ps1" -WorkerId $id
+            $reply = & "$Scripts\recv-worker.ps1" -WorkerId $id -InReplyTo $sent | ConvertFrom-Json
+            Assert-True ((Test-Path "$capture\delayed") -and $reply.error -match "cancelled" -and $reply.guard.measurement_ok -and
+                (Get-BuildTestState).integrity_error -and !(Test-Path "$($pair.pair_dir)\active-turn.json")) "end waits for measured cancellation"
+        }
+    }
+    ReviewReconnect = {
+        . "$Scripts\common.ps1"
+        . "$Scripts\app-server.ps1"
+        $fake = New-FakeCodex -Directory "$suiteRoot\reconnect" -SupportsAppServer
+        $pair = & "$Scripts\new-pair.ps1" -NoSpawn -Transport app-server -Task reconnect -CodexBin $fake -CodexModel configured-default -CodexReasoning auto | Select-Object -Last 1 | ConvertFrom-Json
+        try {
+            $ask = @{WorkerId=$pair.pair_id; TimeoutSec=20; RawJson=$true}
+            $first = & "$Scripts\ask-worker.ps1" @ask -Message first | ConvertFrom-Json
+            $path = Get-CoReviewAppServerBrokerStatePath $fake
+            $probe = [IO.File]::ReadAllText($path)
+            & "$Scripts\end-worker.ps1" -WorkerId $pair.pair_id
+            $second = & "$Scripts\ask-worker.ps1" @ask -Message resume | ConvertFrom-Json
+            Assert-True ($second.content -eq $first.content -and [IO.File]::ReadAllText($path) -ceq $probe) "direct resume skips failed broker probe"
+        } finally { & "$Scripts\end-pair.ps1" -PairId $pair.pair_id -Delete }
+    }
     BuildReadOnlyTimeout = {
         $buildFake = New-FakeCodex -Directory (Join-Path $suiteRoot "read fake") -SupportsAppServer
         Invoke-BuildFixture {
