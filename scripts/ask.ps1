@@ -4,6 +4,9 @@
 param(
     [Parameter(Mandatory=$true)][string]$PairId,
     [Parameter(ParameterSetName="Inline")][string]$Message,
+    [Parameter(ParameterSetName="Accept")][string]$CandidateTree,
+    [Parameter(ParameterSetName="Accept")][string]$CommitMessage,
+    [Parameter(ParameterSetName="Accept")][string]$CommitMessageFile,
     [Parameter(Mandatory=$true, ParameterSetName="File")][string]$MessageFile,
     [string]$Type = "request",
     [int]$TimeoutSec = 600,
@@ -30,7 +33,13 @@ $toClaude = Join-Path -Path $pairDir -ChildPath "to-claude.jsonl"
 if (Test-Path -LiteralPath $toClaude -PathType Leaf) { $outboxOffset = (Get-Item -LiteralPath $toClaude).Length }
 
 # Invoke send.ps1 in-process via the call operator (no subshell, no exec-policy flag).
-if ($PSCmdlet.ParameterSetName -eq "File") {
+if ($PSCmdlet.ParameterSetName -eq "Accept") {
+    $params = @{}
+    foreach ($key in "CandidateTree","CommitMessage","CommitMessageFile") {
+        if ($PSBoundParameters.ContainsKey($key)) { $params[$key] = $PSBoundParameters[$key] }
+    }
+    $msgId = & $sendPath -PairId $PairId -Type $Type -InReplyTo $InReplyTo -RefreshRules:$RefreshRules @params -Model $Model -Reasoning $Reasoning -TurnTimeoutSec $TurnTimeoutSec -Queue:$Queue
+} elseif ($PSCmdlet.ParameterSetName -eq "File") {
     $msgId = (& $sendPath -PairId $PairId -Type $Type -InReplyTo $InReplyTo -RefreshRules:$RefreshRules -MessageFile $MessageFile -Model $Model -Reasoning $Reasoning -TurnTimeoutSec $TurnTimeoutSec -Queue:$Queue | Select-Object -Last 1).ToString().Trim()
 } else {
     $msgId = (& $sendPath -PairId $PairId -Type $Type -InReplyTo $InReplyTo -RefreshRules:$RefreshRules -Message $Message -Model $Model -Reasoning $Reasoning -TurnTimeoutSec $TurnTimeoutSec -Queue:$Queue | Select-Object -Last 1).ToString().Trim()

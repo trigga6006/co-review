@@ -179,11 +179,13 @@ try {
         $meta.out_of_scope = $OutOfScope
         $meta.max_changed_lines = $MaxChangedLines
         $meta.forbid_paths = @($ForbidPath)
+        foreach ($pattern in $ForbidPath) { [void](ConvertTo-BuildPathRegex $pattern) }
         $meta.allow_binary = [bool]$AllowBinary
         $meta.rules_files = @(Get-BuildRules $meta $RulesFile | Select-Object path,sha256)
         $state += @{
             phase="planning"; task_started=$false; pending_plan=$null; approved_plan=$null; writable_request=$null
             decisions=@(); outstanding_question=$null; blocked=$null; last_build_reply_id=$null
+            acceptance=$null; commit_intent=$null; commit_sha=$null
             effective_rules=$meta.rules_files; last_guard=$null; last_ready=$null; integrity_error=$null
         }
     }

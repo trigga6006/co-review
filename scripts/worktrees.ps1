@@ -6,7 +6,7 @@ function Get-CoReviewWorktreeRoot {
 }
 
 function Invoke-CoReviewGit {
-    param([string]$Root, [string[]]$Arguments, [string]$Index)
+    param([string]$Root, [string[]]$Arguments, [string]$Index, [switch]$Raw)
     $psi = [Diagnostics.ProcessStartInfo]::new("git.exe")
     $psi.WorkingDirectory = $Root
     $psi.UseShellExecute = $false
@@ -19,15 +19,20 @@ function Invoke-CoReviewGit {
     $proc = [Diagnostics.Process]::Start($psi)
     try {
         $errors = $proc.StandardError.ReadToEndAsync()
-        $output = $proc.StandardOutput.ReadToEnd()
+        if ($Raw) {
+            $buffer = [IO.MemoryStream]::new()
+            $proc.StandardOutput.BaseStream.CopyTo($buffer)
+            $output = [Text.UTF8Encoding]::new($false,$true).GetString($buffer.ToArray())
+        } else { $output = $proc.StandardOutput.ReadToEnd() }
         $proc.WaitForExit()
         if ($proc.ExitCode -ne 0) { throw "git $($Arguments[0]) failed in $Root ($($errors.Result.Trim()))" }
+        if ($Raw) { return $output }
         return $output.TrimEnd([char[]]"`r`n")
     } finally { $proc.Dispose() }
 }
 
 function Assert-CoReviewBuildCheckout {
-    param($Meta, [string]$PairId)
+    param($Meta, [string]$PairId, [string]$ExpectedHead=$Meta.base_commit)
     $root = Get-CanonicalDirectory (Join-Path (Get-CoReviewWorktreeRoot) $PairId)
     $task = Get-CanonicalDirectory (Join-Path $root $Meta.task_relative_path)
     $sourceTask = [IO.Path]::GetFullPath((Join-Path $Meta.source_repo $Meta.task_relative_path)).TrimEnd('\')
@@ -40,7 +45,7 @@ function Assert-CoReviewBuildCheckout {
     $identity = (Invoke-CoReviewGit $root @("rev-parse","--path-format=absolute","--show-toplevel","--git-common-dir","HEAD")) -split '\r?\n'
     $common = Invoke-CoReviewGit $Meta.source_repo @("rev-parse","--path-format=absolute","--git-common-dir")
     if ($identity.Count -ne 3 -or (Get-CanonicalDirectory $identity[0]) -ne $root -or $identity[1] -ne $common -or
-        $identity[2] -cne $Meta.base_commit -or (Invoke-CoReviewGit $root @("branch","--show-current")) -cne $Meta.worktree_branch -or
+        $identity[2] -cne $ExpectedHead -or (Invoke-CoReviewGit $root @("branch","--show-current")) -cne $Meta.worktree_branch -or
         (Get-CanonicalDirectory (Invoke-CoReviewGit $task @("rev-parse","--show-toplevel"))) -ne $root) {
         throw "Build checkout repository, branch or HEAD changed"
     }
@@ -54,9 +59,155 @@ function Get-CoReviewCandidateTree {
         [void](Invoke-CoReviewGit $root @("read-tree",$Meta.base_commit) $index)
         [void](Invoke-CoReviewGit $root @("add","-A","--",".") $index)
         $tree = Invoke-CoReviewGit $root @("write-tree") $index
+        $dirty = Invoke-CoReviewGit $root @("diff-files","--raw","-z","--ignore-submodules=none","--") $index -Raw
+        if ($dirty) { throw "Uncaptured worktree change or dirty submodule: $($dirty.Replace([char]0,[char]32))" }
         if ($tree -cnotmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') { throw "Invalid candidate tree" }
         return $tree
     } finally { [IO.File]::Delete($index) }
+}
+
+function ConvertTo-BuildPathRegex {
+    param([string]$Pattern)
+    $path = $Pattern.Replace('\','/')
+    if (!$path -or $path -match '//|:|(^|/)\.{1,2}(/|$)') { throw "Invalid forbidden path: $Pattern" }
+    if ($path.EndsWith('/')) { $path += '**' }
+    $parts = $path.TrimStart('/') -split '/'
+    $expr = '\A'
+    for ($i=0; $i -lt $parts.Count; $i++) {
+        $part = $parts[$i]
+        if ($part -eq '**') {
+            if ($i -eq $parts.Count-1) { $expr += '.+' } else { $expr += '(?:[^/]+/)*' }
+        } else {
+            if ($part.Contains('**')) { throw "Use ** as a whole component in $Pattern" }
+            $expr += [regex]::Escape($part).Replace('\*','[^/]*').Replace('\?','[^/]')
+            if ($i -lt $parts.Count-1) { $expr += '/' }
+        }
+    }
+    return [regex]::new($expr+'\z','IgnoreCase,CultureInvariant,Singleline',[TimeSpan]::FromSeconds(1))
+}
+
+function ConvertFrom-BuildDiff {
+    param([string]$Stats, [string]$Raw, $Meta)
+    $patterns = @($Meta.forbid_paths | ForEach-Object { ConvertTo-BuildPathRegex $_ })
+    $modes = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    $entries = $Raw.Split([char]0)
+    if ($entries[-1] -or $entries.Count % 2 -ne 1) { throw "Incomplete raw Git diff" }
+    for ($i=0; $i -lt $entries.Count-1; $i+=2) {
+        if ($entries[$i] -cnotmatch '^:(?<old>000000|100644|100755|120000|160000) (?<new>000000|100644|100755|120000|160000) ([0-9a-f]{40}|[0-9a-f]{64}) ([0-9a-f]{40}|[0-9a-f]{64}) [ADMT]\z' -or !$entries[$i+1]) {
+            throw "Invalid raw Git diff"
+        }
+        $modes.Add($entries[$i+1],"$($Matches.old) $($Matches.new)")
+    }
+    $guard = [ordered]@{ measurement_ok=$true; passed=$false; additions=0L; deletions=0L; changed_lines=0L
+        max_changed_lines=$Meta.max_changed_lines; binary_paths=@(); forbidden_paths=@(); mode_changes=@(); violations=@() }
+    $records = $Stats.Split([char]0)
+    if ($records[-1]) { throw "Incomplete Git numstat" }
+    for ($i=0; $i -lt $records.Count-1; $i++) {
+        $add,$del,$path = $records[$i] -split '\t',3
+        if (!$path -or !$modes.ContainsKey($path)) { throw "Unknown or duplicate Git numstat path: $path" }
+        $mode = $modes[$path]
+        [void]$modes.Remove($path)
+        if ($mode.Contains('160000')) { $guard.violations += "Submodule change: $path" }
+        if (!$mode.Contains('000000') -and $mode.Substring(0,6) -ne $mode.Substring(7)) { $guard.mode_changes += $path }
+        if ($add -eq '-' -and $del -eq '-') {
+            $guard.binary_paths += $path
+            if (!$Meta.allow_binary) { $guard.violations += "Binary change: $path" }
+        } else {
+            if ($add -notmatch '^[0-9]+\z' -or $del -notmatch '^[0-9]+\z') { throw "Invalid Git numstat for $path" }
+            if ([long]$add -gt [long]::MaxValue - $guard.changed_lines -or [long]$del -gt [long]::MaxValue - $guard.changed_lines - [long]$add) {
+                throw "Git numstat overflow"
+            }
+            $guard.additions += [long]$add
+            $guard.deletions += [long]$del
+            $guard.changed_lines = $guard.additions + $guard.deletions
+        }
+        foreach ($pattern in $patterns) {
+            if ($pattern.IsMatch($path)) {
+                $guard.forbidden_paths += $path
+                $guard.violations += "Forbidden path: $path"
+                break
+            }
+        }
+        if ($path -match '(^|/)Microsoft/Windows/PowerShell/ModuleAnalysisCache(/|$)') { $guard.violations += "Cache artifact: $path" }
+    }
+    if ($modes.Count) { throw "Missing Git numstat records" }
+    if ($Meta.max_changed_lines -and $guard.changed_lines -gt $Meta.max_changed_lines) {
+        $guard.violations += "Changed lines $($guard.changed_lines) exceed limit $($Meta.max_changed_lines)"
+    }
+    $guard.passed = !$guard.violations.Count
+    return $guard
+}
+
+function Assert-BuildIndex {
+    param($Meta, [string]$Expected=$Meta.base_commit)
+    $root = $Meta.worktree_path
+    try {
+        [void](Invoke-CoReviewGit $root @("diff-index","--cached","--quiet","--ignore-submodules=none",$Expected,"--"))
+        $files = Invoke-CoReviewGit $root @("ls-files","-v","--stage","-z") -Raw
+        if (!$files -or $files[-1] -ne [char]0 -or $files -cmatch '(?:\A|\x00)(?!H [0-7]{6} [0-9a-f]+ 0\t)(?=[^\x00])') {
+            if ($files -or (Invoke-CoReviewGit $root @("ls-tree","-r","-z",$Expected) -Raw)) { throw "Incomplete or unexpected index entries" }
+        }
+    } catch { throw "Build real index changed or unreadable. $($_.Exception.Message)" }
+}
+
+function Measure-BuildCandidate {
+    param($Meta, $PairDir, [string]$ExpectedHead=$Meta.base_commit)
+    $root = $Meta.worktree_path
+    Assert-CoReviewBuildCheckout $Meta $Meta.pair_id $ExpectedHead
+    Assert-BuildIndex $Meta $ExpectedHead
+    foreach ($dir in $root,$Meta.project_cwd) {
+        $cache = Join-Path $dir 'Microsoft\Windows\PowerShell\ModuleAnalysisCache'
+        if (Test-Path -LiteralPath $cache -ErrorAction Stop) { throw "Unexpected PowerShell cache: $cache" }
+    }
+    $tree = Get-CoReviewCandidateTree $Meta $PairDir
+    $baseTree = Invoke-CoReviewGit $root @("rev-parse","--verify","$($Meta.base_commit)^{tree}")
+    $options = @("-z","--no-renames","--no-ext-diff","--no-textconv","--no-color","--ignore-submodules=none",$Meta.base_commit,$tree,"--")
+    $stats = Invoke-CoReviewGit $root (@("diff","--numstat")+$options) -Raw
+    $raw = Invoke-CoReviewGit $root (@("diff","--raw","--no-abbrev")+$options) -Raw
+    if ((!$raw) -ne ($baseTree -ceq $tree)) { throw "Incomplete Git comparison" }
+    $guard = ConvertFrom-BuildDiff $stats $raw $Meta
+    $guard.candidate_tree = $tree
+    $guard.base_tree = $baseTree
+    Assert-BuildIndex $Meta $ExpectedHead
+    Assert-CoReviewBuildCheckout $Meta $Meta.pair_id $ExpectedHead
+    return [pscustomobject]$guard
+}
+
+function New-BuildPreparation {
+    param($Root, $Prep, $Acceptance)
+    [void](Invoke-CoReviewGit $Root @("worktree","add","--detach","--no-checkout",$Prep,$Acceptance.base))
+    [void](Invoke-CoReviewGit $Prep @("read-tree","--reset","-u",$Acceptance.tree))
+    if ((Invoke-CoReviewGit $Prep @("write-tree")) -cne $Acceptance.tree) { throw "Preparation tree mismatch" }
+    $file = "$Prep.message"
+    try {
+        [IO.File]::WriteAllText($file,$Acceptance.message,[Text.UTF8Encoding]::new($false))
+        [void](Invoke-CoReviewGit $Prep @("commit","--cleanup=verbatim","--file",$file))
+    } finally { [IO.File]::Delete($file) }
+}
+
+function Get-BuildPreparedCommit {
+    param($Root, $Prep, $Acceptance)
+    $common = @("rev-parse","--path-format=absolute","--git-common-dir")
+    if (!(Test-Path -LiteralPath "$Prep\.git" -PathType Leaf) -or
+        (Get-CanonicalDirectory (Invoke-CoReviewGit $Prep @("rev-parse","--show-toplevel"))) -ne $Prep -or
+        (Invoke-CoReviewGit $Prep $common) -ne (Invoke-CoReviewGit $Root $common) -or
+        (Invoke-CoReviewGit $Prep @("branch","--show-current"))) { throw "Invalid detached build preparation" }
+    $sha = Invoke-CoReviewGit $Prep @("rev-parse","HEAD")
+    if ($sha -ceq $Acceptance.base) { throw "Interrupted preparation has no commit. Inspect before retrying." }
+    Assert-BuildCommit $Root $sha $Acceptance
+    return $sha
+}
+
+function Assert-BuildCommit {
+    param($Root, $Sha, $Acceptance)
+    if ($Sha -cnotmatch '^(?:[a-f0-9]{40}|[a-f0-9]{64})$') { throw "Invalid commit SHA" }
+    $commit = Invoke-CoReviewGit $Root @("--no-replace-objects","cat-file","commit",$Sha) -Raw
+    $headers,$body = $commit -split '\n\n',2
+    $parents = @($headers -split '\n' | Where-Object { $_ -clike 'parent *' })
+    if (($headers -split '\n')[0] -cne "tree $($Acceptance.tree)" -or $parents.Count -ne 1 -or
+        $parents[0] -cne "parent $($Acceptance.base)" -or ![string]::Equals($body,$Acceptance.message,[StringComparison]::Ordinal)) {
+        throw "Prepared commit parent, tree or message differs from acceptance"
+    }
 }
 
 function Get-CoReviewGitInfo {

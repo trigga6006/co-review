@@ -78,7 +78,7 @@ if ($workerMode -eq "build") {
     . (Join-Path $PSScriptRoot "worktrees.ps1")
     . (Join-Path $PSScriptRoot "build.ps1")
     try {
-        Assert-BuildMetadata $meta $PairId
+        Assert-BuildMetadata $meta $PairId -Startup
         if ($DryRun -or $CodexBin -ne $meta.codex_bin -or $CodexModel -ne $meta.codex_model -or $CodexReasoning -ne $meta.codex_reasoning) {
             throw "Build listener overrides are unavailable"
         }
@@ -170,7 +170,12 @@ function Write-Log {
 function Get-State {
     if (Test-Path $stateFile) {
         $loaded = Get-Content $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
-        if ($workerMode -eq "build" -and !$loaded.phase) { throw "Invalid build state" }
+        if ($workerMode -eq "build") {
+            if (!$loaded.phase) { throw "Invalid build state" }
+            foreach ($field in "acceptance","commit_intent","commit_sha") {
+                if (!$loaded.PSObject.Properties[$field]) { $loaded | Add-Member $field $null }
+            }
+        }
         if ($null -eq $loaded.PSObject.Properties['completed_turns']) { $loaded | Add-Member completed_turns 0 -Force }
         if ($null -eq $loaded.PSObject.Properties['inbox_offset']) { $loaded | Add-Member inbox_offset 0 -Force }
         if ($null -eq $loaded.PSObject.Properties['codex_thread_id']) { $loaded | Add-Member codex_thread_id $null -Force }
@@ -205,6 +210,11 @@ function Append-Reply {
     if ($BuildResult) {
         $obj.state = $BuildResult.kind
         if ($obj.state -in @("plan","ready")) { $obj.checkpoint = $obj.state; $obj.state = "checkpoint" }
+    }
+    if ($workerMode -eq "build") {
+        $obj.guard = $script:currentGuard
+        $obj.candidate_tree = $script:currentGuard.candidate_tree
+        if ($BuildResult.kind -eq "done") { $obj.commit_sha = $BuildResult.commit_sha }
     }
     $line = $obj | ConvertTo-Json -Compress -Depth 10
     [System.IO.File]::AppendAllText($toClaude, ($line + [Environment]::NewLine), [System.Text.UTF8Encoding]::new($false))
@@ -509,6 +519,41 @@ function Invoke-Codex {
     }
 }
 
+function Stop-FailedBuildTurn {
+    param($State, $Started)
+    $client = $script:appServerClient
+    $script:appServerLoadedThreadId = ""
+    $script:appServerClient = $null
+    $server = $client.process
+    try {
+        if (!$server.HasExited) { Stop-CoReviewProcessTree -ProcessId $server.Id }
+        if (!$server.WaitForExit(5000)) { throw "Server did not exit" }
+        # EOF can mean the server exited before teardown. Only target children
+        # created during this retained process handle's lifetime, never a reused PID.
+        $children = Get-CimInstance Win32_Process -Filter "ParentProcessId = $($server.Id)" -ErrorAction Stop
+        foreach ($child in $children) {
+            if ($child.CreationDate -lt $Started -or $child.CreationDate -gt $server.ExitTime) { continue }
+            $live = Get-Process -Id $child.ProcessId -ErrorAction SilentlyContinue
+            if ($live -and $live.StartTime -le $server.ExitTime) { Stop-CoReviewProcessTree -ProcessId $live.Id }
+        }
+        Stop-CoReviewAppServerClient $client
+    } catch {
+        $State.integrity_error = "Build termination unconfirmed: $($_.Exception.Message)"
+        $script:currentGuard = $State.last_guard = @{measurement_ok=$false; passed=$false; violations=@($State.integrity_error)}
+        throw $State.integrity_error
+    }
+}
+
+function Update-BuildGuard {
+    param($State, [string]$ExpectedHead=$meta.base_commit)
+    try { $script:currentGuard = Measure-BuildCandidate $meta $pairDir $ExpectedHead }
+    catch {
+        $State.integrity_error = $_.Exception.Message
+        $script:currentGuard = @{measurement_ok=$false; passed=$false; violations=@($State.integrity_error)}
+        throw
+    } finally { $State.last_guard = $script:currentGuard }
+}
+
 function Invoke-BuildDispatch {
     param($State, $Message, [int]$TimeoutSec)
     $ErrorActionPreference = "Stop"
@@ -537,16 +582,18 @@ function Invoke-BuildDispatch {
         Save-State $State
     }
     if ($Message.type -eq "go") { $State.approved_plan = $State.pending_plan }
+    if ($Message.type -eq "fix") { $State.last_ready = $null }
+    $writable = $phase -eq "implementing"
+    $final = $phase -eq "finalization"
+    $allowed = if ($writable) { @("question","ready","blocked") } elseif ($final) { @("done","blocked") } else { @("question","plan","blocked") }
     $turn = @{
         Client=$script:appServerClient; PairId=$PairId; ThreadId=$State.codex_thread_id; MessageId=$Message.id
         WorkingDirectory=$workDir; OutboxPath=$toClaude; ActiveTurnFile=$activeTurnFile
-        Model=$CodexModel; Reasoning=$CodexReasoning; TimeoutSec=$TimeoutSec; OutputSchema=Get-BuildSchema
+        Model=$CodexModel; Reasoning=$CodexReasoning; TimeoutSec=$TimeoutSec; OutputSchema=Get-BuildSchema $allowed
         # Charge each flushed turn/start, even when the reply or its repair fails validation.
         OnDispatched={ $State.completed_turns++; Save-State $State }
         MaxProgressUpdates=$meta.max_progress_updates; ProgressMinIntervalSec=$meta.progress_min_interval_sec
     }
-    $writable = $phase -eq "implementing"
-    $allowed = if ($writable) { @("question","ready","blocked") } else { @("question","plan","blocked") }
     for ($attempt = 0; $attempt -le 1; $attempt++) {
         $number = $State.completed_turns + 1
         if ($meta.max_turns -and $number -gt $meta.max_turns) { throw "Malformed build reply. No turn budget for repair." }
@@ -556,6 +603,24 @@ function Invoke-BuildDispatch {
             $turn.Repair = $true
             $turn.MaxProgressUpdates = 0
         }
+        if (Test-Path -LiteralPath $cancelMarker) { throw "Build cancelled before dispatch" }
+        $previous = $State.last_guard.candidate_tree
+        Update-BuildGuard $State
+        $before = $State.last_guard.candidate_tree
+        if ($attempt -and $before -cne $previous) {
+            $State.integrity_error = "Build candidate changed before format repair"
+            throw $State.integrity_error
+        }
+        if ($final -and !$attempt) {
+            if (!$State.last_guard.passed -or $before -cne $Message.candidate_tree -or $before -ceq $State.last_guard.base_tree -or
+                ($State.last_ready.rule_hashes -join ',') -cne ($State.effective_rules.sha256 -join ',')) {
+                return [pscustomobject]@{kind="blocked"; phase="implementing"; body="Candidate changed, empty or blocked. Request a fix and review a fresh ready."}
+            }
+            $State.phase = "finalization"
+            $State.acceptance = @{request_id=$Message.id; ready_id=$Message.in_reply_to; tree=$before; message=$Message.commit_message
+                base=$meta.base_commit; branch=$meta.worktree_branch; hashes=$State.last_ready.rule_hashes}
+            Save-State $State
+        }
         $turn.Prompt = New-BuildEnvelope $meta $State $Message $phase $rules $number $TimeoutSec
         if ($attempt) {
             $turn.Prompt += "`nREAD-ONLY FORMAT REPAIR ONLY. Do no work or edits. Reformat your previous report as one schema object. Allowed kinds: $($allowed -join ', ')."
@@ -564,36 +629,116 @@ function Invoke-BuildDispatch {
         $turn.BuildPolicy = if ($readOnly) { @{type="readOnly"} } else {
             @{type="workspaceWrite"; writableRoots=@($meta.worktree_path); networkAccess=$false}
         }
-        Assert-CoReviewBuildCheckout $meta $PairId
-        if ($readOnly) { $before = Get-CoReviewCandidateTree $meta $pairDir }
-        if (Test-Path -LiteralPath $cancelMarker) { throw "Build cancelled before dispatch" }
         if (!$readOnly) {
             # An invalid final or interrupted turn must never make this approval reusable.
             $State.writable_request = @{id=$Message.id; action=$Message.type; in_reply_to=$Message.in_reply_to}
             Save-State $State
         }
+        $failure = $null
+        $finished = $false
+        $started = $turn.Client.process.StartTime
         try {
             $result = Invoke-CoReviewAppServerTurn @turn
+            if (Test-Path -LiteralPath $cancelMarker) { throw "Build cancelled" }
+            $finished = $true
+            $reply = ConvertFrom-BuildReply $result.Reply
+            if ($reply -and $reply.kind -cnotin $allowed) { throw "Build protocol error. Unexpected $($reply.kind) during $phase" }
+            if (!$reply -and $attempt) { throw "Malformed build reply after one read-only format repair" }
         } catch {
-            $State.integrity_error = "Build execution failed. Inspect the worktree before restarting."
-            throw
-        } finally {
-            try {
-                Assert-CoReviewBuildCheckout $meta $PairId
-                if ($readOnly -and (Get-CoReviewCandidateTree $meta $pairDir) -cne $before) {
-                    throw "Read-only build turn changed the candidate tree"
-                }
-            } catch {
-                $State.integrity_error = $_.Exception.Message
-                throw
-            }
+            $failure = $_
+            if (!$finished) { $State.integrity_error = "Build execution failed. Inspect the worktree before restarting." }
+            Stop-FailedBuildTurn $State $started
         }
-        $reply = ConvertFrom-BuildReply $result.Reply
+        Update-BuildGuard $State
+        if ($readOnly -and $State.last_guard.candidate_tree -cne $before) {
+            $State.integrity_error = "Read-only build turn changed the candidate tree"
+            $State.last_guard.passed = $false
+            $State.last_guard.violations += $State.integrity_error
+            throw $State.integrity_error
+        }
+        if ($failure) { throw $failure }
+        if (!$State.last_guard.passed) {
+            return [pscustomobject]@{kind="blocked"; phase=$phase; body="Host guard: $($State.last_guard.violations -join ', '). $($reply.kind) $($reply.body)"}
+        }
+        if ($final) { [void](Read-BuildRules $meta $State $Message) }
         if (!$reply) { continue }
-        if ($reply.kind -cnotin $allowed) { throw "Build protocol error. Unexpected $($reply.kind) during $phase" }
         return [pscustomobject]@{ kind=$reply.kind; body=$reply.body; phase=$phase }
     }
-    throw "Malformed build reply after one read-only format repair"
+}
+
+# The durable intent precedes any hook. Only the original dispatch can create a commit.
+function Complete-BuildCommit {
+    param($State, [switch]$Prepare)
+    $a = $State.acceptance
+    $intent = $State.commit_intent
+    $root = $meta.worktree_path
+    if ($intent.key -cnotmatch '^[0-9a-f]{32}$' -or $intent.reply_id -cnotmatch '^cdx-\d+$' -or
+        $a.base -cne $meta.base_commit -or $a.branch -cne $meta.worktree_branch -or
+        $a.request_id -cne $State.last_processed -or $a.ready_id -cne $State.last_ready.id -or
+        $a.tree -cne $State.last_ready.candidate_tree -or !$State.last_guard.passed -or
+        $State.last_guard.candidate_tree -cne $a.tree -or !$intent.body -or
+        ($a.hashes -join ',') -cne ($State.effective_rules.sha256 -join ',')) { throw "Invalid build commit intent" }
+    $prep = Join-Path $pairDir "prepare-$($intent.key)"
+    $cancel = Join-Path $cancelDir "$($a.request_id).cancel"
+    if ($Prepare) {
+        if (Test-Path -LiteralPath $cancel) { throw "Cancelled before commit" }
+        New-BuildPreparation $root $prep $a
+    }
+    $sha = Get-BuildPreparedCommit $root $prep $a
+    if ($State.commit_sha -and $State.commit_sha -cne $sha) { throw "Prepared SHA changed" }
+    $State.commit_sha = $sha
+    Save-State $State
+    $head = Invoke-CoReviewGit $root @("rev-parse","HEAD")
+    if ($head -ceq $a.base) {
+        Update-BuildGuard $State
+        if (!$State.last_guard.passed -or $State.last_guard.candidate_tree -cne $a.tree) { throw "Accepted candidate changed before publication" }
+        [void](Read-BuildRules $meta $State @{})
+        if (Test-Path -LiteralPath $cancel) { throw "Cancelled before branch update" }
+        [void](Invoke-CoReviewGit $root @("update-ref","refs/heads/$($a.branch)",$sha,$a.base))
+    } elseif ($head -cne $sha) { throw "Unexpected worker HEAD during acceptance" }
+
+    Assert-CoReviewBuildCheckout $meta $PairId $sha
+    # A crash can leave the original index at either side of the branch update.
+    $indexed = Invoke-CoReviewGit $root @("write-tree")
+    if ($indexed -ceq $State.last_guard.base_tree) {
+        Assert-BuildIndex $meta
+        [void](Invoke-CoReviewGit $root @("read-tree",$a.tree))
+    } elseif ($indexed -cne $a.tree) { throw "Unexpected index during acceptance" }
+    Assert-BuildCommit $root $sha $a
+    Update-BuildGuard $State $sha
+    if (!$State.last_guard.passed -or $State.last_guard.candidate_tree -cne $a.tree) { throw "Worktree changed during publication" }
+    $State.phase = "done"
+    $State.last_build_reply_id = $intent.reply_id
+}
+
+function Publish-BuildAcceptance {
+    param($State, [switch]$Prepare)
+    $ErrorActionPreference = "Stop"
+    $a = $State.acceptance
+    $intent = $State.commit_intent
+    $script:currentGuard = $State.last_guard
+    if (!$State.integrity_error -and $State.phase -ne "done") {
+        try { Complete-BuildCommit $State -Prepare:$Prepare }
+        catch { $State.integrity_error = "Build commit requires inspection: $($_.Exception.Message)" }
+        Save-State $State
+    }
+    if (!$State.integrity_error) {
+        $prep = Join-Path $pairDir "prepare-$($intent.key)"
+        Assert-CoReviewBuildCheckout $meta $PairId $State.commit_sha
+        Assert-BuildCommit $meta.worktree_path $State.commit_sha $a
+        if ($intent.key -cmatch '^[a-f0-9]{32}$' -and (Test-Path -LiteralPath $prep)) {
+            try {
+                if ((Get-BuildPreparedCommit $meta.worktree_path $prep $a) -cne $State.commit_sha) { throw "Preparation changed" }
+                [void](Invoke-CoReviewGit $meta.worktree_path @("worktree","remove",$prep))
+            } catch { Write-Log "Retained preparation for inspection: $($_.Exception.Message)" }
+        }
+    }
+    if (@(Get-CoReviewPendingRequestIds $toCodex $toClaude) -contains $a.request_id) {
+        $result = if (!$State.integrity_error) { @{kind="done"; commit_sha=$State.commit_sha} }
+        $body = if ($result) { $intent.body } else { "" }
+        [void](Append-Reply $a.request_id $body $State.integrity_error $intent.reply_id $result)
+    }
+    Remove-Item -LiteralPath $activeTurnFile -Force -ErrorAction SilentlyContinue
 }
 
 # Main loop
@@ -601,6 +746,22 @@ Write-Log "Listener started for $PairId"
 $lastActivityAt = [DateTimeOffset]::Now
 $retireAfterBatch = $false
 $stopForUnconfirmedTurn = $false
+
+if ($workerMode -eq "build") {
+    $saved = Get-State
+    if ($saved.commit_intent) {
+        Publish-BuildAcceptance $saved
+        Close-CoReviewListenerResources
+        exit 0
+    }
+    if ($saved.acceptance) {
+        # No durable final handoff. Never repeat an interrupted finalization.
+        $saved.integrity_error = "Interrupted finalization requires inspection"
+        if (!(Test-Path $activeTurnFile)) { Write-CoReviewJson $activeTurnFile @{message_id=$saved.acceptance.request_id} }
+        $saved.acceptance = $null
+        Save-State $saved
+    }
+}
 
 # A hard-killed listener used to leave the current request unacknowledged. On
 # restart that caused a mutating writable-worker turn to run a second time. Convert a
@@ -709,6 +870,7 @@ while ($true) {
         $terminalContent = ""
         $terminalError = ""
         $buildResult = $null
+        $script:currentGuard = $null
         $cancelMarker = Join-Path $cancelDir ([string]$msg.id + ".cancel")
         $completedTurns = if ($null -ne $state.PSObject.Properties['completed_turns']) { [int]$state.completed_turns } else { 0 }
         $maxTurns = [int]$meta.max_turns
@@ -725,6 +887,10 @@ while ($true) {
                 $terminalContent = $buildResult.body
             } catch {
                 $terminalError = $_.Exception.Message
+                if ($script:appServerClient -and $state.completed_turns -gt $completedTurns) {
+                    try { Stop-FailedBuildTurn $state $script:appServerClient.process.StartTime }
+                    catch { $terminalError += " $($_.Exception.Message)" }
+                }
                 Write-Log "Build $($msg.id) failed: $terminalError"
             }
         } elseif ($DryRun) {
@@ -817,6 +983,23 @@ while ($true) {
         $replyId = $null
         if ($workerMode -eq "build") {
             $replyId = New-ReplyId
+            if ($buildResult.kind -eq "done") {
+                $state.last_processed = $msg.id
+                $state.inbox_offset = [long]$msg._queue_end_offset
+                $state.commit_intent = @{key=[guid]::NewGuid().ToString("N"); reply_id=$replyId; body=$buildResult.body}
+                Save-State $state
+                Publish-BuildAcceptance $state -Prepare
+                $retireAfterBatch = $true
+                break
+            }
+            if ($state.acceptance -and $terminalError) {
+                $state.acceptance = $null
+                $state.integrity_error = "Finalization failed. $terminalError"
+            }
+            if ($msg.type -eq "accept" -and $buildResult.kind -eq "blocked") {
+                $state.acceptance = $state.last_ready = $null
+                $buildResult.phase = "implementing"
+            }
             if ($buildResult) { Complete-BuildReply $state $msg $buildResult $replyId }
         } else { $state = Get-State }
         $state.last_processed = $msg.id

@@ -1,6 +1,6 @@
 # Build-only policy shared by creation, the sender and the listener.
 function Assert-BuildMetadata {
-    param($Meta, [string]$PairId)
+    param($Meta, [string]$PairId, [switch]$Startup)
     if ($Meta.mode -ne "build" -or $Meta.pair_id -ne $PairId -or $Meta.schema_version -ne 2 -or
         !$Meta.source_repo -or !$Meta.source_project_cwd -or !$Meta.task_relative_path -or
         $Meta.transport -ne "app-server" -or $Meta.connection_mode -ne "direct" -or
@@ -8,10 +8,17 @@ function Assert-BuildMetadata {
         $Meta.profile -or $Meta.search_enabled -or $Meta.add_dirs.Count -or $Meta.config_overrides.Count -or
         $Meta.dry_run_listener -or $Meta.codex_timeout_sec -le 0 -or !$Meta.original_task -or
         $Meta.rules_files -isnot [array] -or $Meta.forbid_paths -isnot [array] -or $null -eq $Meta.max_changed_lines -or
+        $Meta.max_changed_lines -lt 0 -or $Meta.allow_binary -isnot [bool] -or
         $Meta.codex_model -ne "gpt-6.3-astra" -or $Meta.codex_reasoning -notin @("high","xhigh")) {
         throw "Invalid build metadata. Build requires a direct app-server and a managed worktree without permission overrides."
     }
-    Assert-CoReviewBuildCheckout $Meta $PairId
+    $expected = $Meta.base_commit
+    if ($Startup) {
+        $saved = Get-Content -LiteralPath (Join-Path (Get-PairDir $PairId) "state.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($saved.commit_intent -and $saved.commit_sha -cmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$' -and
+            (Invoke-CoReviewGit $Meta.worktree_path @("rev-parse","HEAD")) -ceq $saved.commit_sha) { $expected = $saved.commit_sha }
+    }
+    Assert-CoReviewBuildCheckout $Meta $PairId $expected
 }
 
 function Get-BuildRules {
@@ -57,7 +64,8 @@ function Read-BuildRules {
 function Get-BuildPhase {
     param($Meta, $State, $Message)
     $action = $Message.type
-    if ($action -eq "accept") { throw "Build acceptance is not yet available. The candidate guard and host commit are required first." }
+    if ($State.phase -eq "done" -or $State.commit_intent -or $State.acceptance) { throw "Build is terminal or acceptance is pending" }
+    if ($action -cne "accept" -and ($Message.candidate_tree -or $Message.commit_message)) { throw "Unexpected acceptance fields" }
     if (!$State.phase -or $State.integrity_error -or $State.writable_request) {
         throw "Build requires inspection. $($State.integrity_error) Pending writable request: $($State.writable_request.id)"
     }
@@ -84,7 +92,18 @@ function Get-BuildPhase {
         return "planning"
     } elseif ($State.phase -eq "planning" -and $action -ceq "adjust") {
         return "planning"
+    } elseif ($State.phase -eq "awaiting_review" -and $State.last_ready.id -ceq $Message.in_reply_to -and $State.approved_plan) {
+        if ($action -ceq "fix") { return "implementing" }
+        if ($action -ceq "accept") {
+            if ($Message.candidate_tree -isnot [string] -or $Message.candidate_tree -cnotmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$' -or
+                !$State.last_guard.passed -or $State.last_guard.candidate_tree -cne $Message.candidate_tree -or
+                $State.last_ready.candidate_tree -cne $Message.candidate_tree) { throw "Acceptance requires the latest passing CandidateTree" }
+            if ($Message.commit_message -isnot [string] -or [string]::IsNullOrWhiteSpace($Message.commit_message) -or
+                $Message.commit_message.Contains([char]0)) { throw "A nonempty commit message is required" }
+            return "finalization"
+        }
     } elseif ($State.blocked) {
+        if ($action -ceq "adjust") { return "planning" }
         if ($State.phase -eq "implementing" -and $action -ceq "fix" -and $State.approved_plan) { return "implementing" }
     } elseif ($State.phase -eq "awaiting_plan_approval" -and $State.pending_plan.id -ceq $Message.in_reply_to) {
         if ($action -ceq "adjust") { return "planning" }
@@ -94,9 +113,10 @@ function Get-BuildPhase {
 }
 
 function Get-BuildSchema {
+    param([string[]]$Allowed=@("question","plan","ready","done","blocked"))
     return @{
         type="object"; required=@("kind","body"); additionalProperties=$false
-        properties=@{ kind=@{ type="string"; enum=@("question","plan","ready","done","blocked") }; body=@{ type="string" } }
+        properties=@{ kind=@{ type="string"; enum=$Allowed }; body=@{ type="string" } }
     }
 }
 
@@ -131,7 +151,13 @@ function Complete-BuildReply {
         "plan" { $State.pending_plan = $record; $State.phase = "awaiting_plan_approval" }
         "question" { $State.outstanding_question = $record }
         "blocked" { $State.blocked = $record }
-        "ready" { $State.last_ready = $record; $State.phase = "awaiting_review" }
+        "ready" {
+            $record | Add-Member candidate_tree $State.last_guard.candidate_tree
+            $record | Add-Member rule_hashes @($State.effective_rules | ForEach-Object { $_.sha256 })
+            $State.last_ready = $record
+            $State.phase = "awaiting_review"
+        }
+        "done" { $State.phase = "done" }
     }
 }
 
@@ -141,6 +167,7 @@ function New-BuildEnvelope {
     $limit = if ($Meta.max_turns) { $Meta.max_turns } else { "unlimited" }
     $lines = if ($Meta.max_changed_lines) { $Meta.max_changed_lines } else { "disabled" }
     $paths = if ($Meta.forbid_paths.Count) { $Meta.forbid_paths -join ", " } else { "none" }
+    $boundary = "The host guards Git-visible changes. Ignored files are outside the check, including read-only checks. Never edit them. Binary changes allowed: $($Meta.allow_binary). Host commit hooks run in a detached checkout."
     if ($Message.type -eq "task") {
         return @"
 CODEX LEAF WORKER
@@ -186,7 +213,7 @@ LIMITS
 Maximum changed lines including tests: $lines
 Forbidden repository-relative paths: $paths
 
-Count additions plus deletions against the base commit. Acceptance is disabled. Stay within the limit. Do not hide changes in ignored files,
+Count additions plus deletions against the base commit. $boundary Stay within the limit. Do not hide changes in ignored files,
 generated artifacts or alternative locations. If the correct solution
 requires exceeding a limit, return blocked and explain the smallest
 necessary change to the assignment.
@@ -231,7 +258,7 @@ and the smallest decision or action needed to resolve it.
     $plan = if ($State.approved_plan) { $State.approved_plan.body } else { "none" }
     $decisions = @($State.decisions | ForEach-Object { "$($_.question)`n$($_.action): $($_.message)" }) -join "`n"
     if ($State.outstanding_question) { $decisions += "`nOutstanding question: $($State.outstanding_question.body)" }
-    if ($Message.refresh_rules) { $decisions += "`nRules refreshed. Remain read-only and produce a new plan before further implementation." }
+    if ($Message.refresh_rules) { $decisions += "`nRules reloaded at Claude's request. Remain read-only and produce a new plan before further implementation." }
     if ($State.blocked) { $decisions += "`nBlocked: $($State.blocked.body)" }
     if (!$decisions) { $decisions = "none" }
     return @"
@@ -283,7 +310,8 @@ Maximum changed lines including tests: $lines
 Forbidden repository-relative paths: $paths
 
 LATEST HOST MEASUREMENT
-Size and path guard unavailable. Acceptance is disabled.
+$($State.last_guard | ConvertTo-Json -Compress -Depth 6)
+$boundary
 
 CLAUDE'S MESSAGE
 $($Message.content)
@@ -308,7 +336,11 @@ Address each review finding individually. Fix confirmed defects.
 For a disputed finding, explain your reasoning with concrete evidence.
 Reverify affected behavior and return a new ready report.
 
-If the latest guard is tripped, do not return ready or done.
+accept:
+Stay read-only. Verify the accepted tree and provide your final handoff as
+done or blocked. Only the host commits after validation. Never run git commit.
+
+If the guard remains tripped after remediation, do not return ready or done.
 Perform only explicitly authorized remediation within the existing
 limits. Otherwise return blocked. Never conceal or discard unrelated
 changes to satisfy the guard.
@@ -345,8 +377,7 @@ $($Meta.progress_min_interval_sec) seconds between updates.
 
 FINAL RESPONSE
 Return exactly one JSON object matching the supplied output schema.
-Use kind "plan", "question", "ready" or "blocked" as permitted
-by the current phase and Claude's action.
+Use only the allowed kinds for this phase and action in the schema.
 Put the complete human-readable report in body.
 Do not wrap the JSON in Markdown fences.
 End the turn immediately after the final response.

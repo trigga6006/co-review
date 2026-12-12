@@ -14,7 +14,8 @@ $result = Invoke-WithCoReviewMutex -Name $mutexName -ScriptBlock {
     if ([int]$meta.max_turns -gt 0 -and (Test-Path -LiteralPath $statePath -PathType Leaf)) {
         $state = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json
         $completedTurns = if ($null -ne $state.PSObject.Properties["completed_turns"]) { [int]$state.completed_turns } else { 0 }
-        if ($completedTurns -ge [int]$meta.max_turns) {
+        if ($completedTurns -ge [int]$meta.max_turns -and !($meta.mode -eq "build" -and $state.acceptance -and
+            @(Get-CoReviewPendingRequestIds (Join-Path $pairDir "to-codex.jsonl") (Join-Path $pairDir "to-claude.jsonl")) -contains $state.acceptance.request_id)) {
             throw "Worker $PairId reached its turn limit ($($meta.max_turns)) and has retired. Start a fresh worker for a new responsibility."
         }
     }

@@ -215,7 +215,7 @@ function Write-CoReviewAppServerMessage {
 }
 
 function Read-CoReviewAppServerMessage {
-    param([Parameter(Mandatory=$true)]$Client, [int]$TimeoutMilliseconds = 30000)
+    param([Parameter(Mandatory=$true)]$Client, [int]$TimeoutMilliseconds = 30000, [string]$BuildCancelPath)
     if ([string]$Client.transport_kind -eq "websocket") {
         if ($null -eq $Client.websocket -or $Client.websocket.State -ne [System.Net.WebSockets.WebSocketState]::Open) { throw "Codex app-server WebSocket closed" }
         $buffer = New-Object byte[] 65536
@@ -237,7 +237,14 @@ function Read-CoReviewAppServerMessage {
     } else {
         if ($null -eq $Client.process -or $Client.process.HasExited) { throw "Codex app-server connection exited" }
         $read = $Client.process.StandardOutput.ReadLineAsync()
-        if (-not $read.Wait([Math]::Max(1, $TimeoutMilliseconds))) {
+        if ($BuildCancelPath) {
+            # The listener owns the whole build process tree. Leave the handle intact for teardown.
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            while (!$read.Wait([Math]::Min(200,[Math]::Max(1,$TimeoutMilliseconds)))) {
+                if ([IO.File]::Exists($BuildCancelPath)) { throw "Build turn cancelled" }
+                if ($watch.ElapsedMilliseconds -ge $TimeoutMilliseconds) { throw "Codex app-server response timed out" }
+            }
+        } elseif (-not $read.Wait([Math]::Max(1, $TimeoutMilliseconds))) {
             # ReadLineAsync cannot be cancelled on the supported runtimes. Retaining this
             # client would leave an outstanding reader that can steal the next response.
             Stop-CoReviewAppServerClient -Client $Client
@@ -487,6 +494,11 @@ function Invoke-CoReviewAppServerTurn {
         thread_id=$ThreadId; turn_id=""; phase="starting"; codex_bin=$Client.codex_bin
         started_at=(Get-Date).ToString("o"); timeout_sec=$TimeoutSec
     }
+    $buildCancelPath = ""
+    if ($BuildPolicy) {
+        $active.build = $true
+        $buildCancelPath = Join-Path (Split-Path $ActiveTurnFile) "cancelled\$MessageId.cancel"
+    }
     # Establish the no-replay marker before turn/start can begin executing.
     [System.IO.File]::WriteAllText($ActiveTurnFile, ($active | ConvertTo-Json -Depth 8), [System.Text.UTF8Encoding]::new($false))
     Write-CoReviewAppServerMessage -Client $Client -Message ([ordered]@{ id=$requestId; method="turn/start"; params=$params })
@@ -499,9 +511,11 @@ function Invoke-CoReviewAppServerTurn {
     $progressCount = 0
     $lastProgress = [DateTimeOffset]::MinValue
     while ([DateTimeOffset]::Now -lt $deadline) {
+        if ($buildCancelPath -and [IO.File]::Exists($buildCancelPath)) { throw "Build turn cancelled" }
         $remaining = [int][Math]::Max(1, ($deadline - [DateTimeOffset]::Now).TotalMilliseconds)
-        try { $message = Read-CoReviewAppServerMessage -Client $Client -TimeoutMilliseconds $remaining }
+        try { $message = Read-CoReviewAppServerMessage -Client $Client -TimeoutMilliseconds $remaining -BuildCancelPath $buildCancelPath }
         catch {
+            if ($BuildPolicy) { throw }
             if ($_.Exception.Message -match 'timed out') {
                 if ([string]$Client.connection_mode -eq "shared" -and [string]::IsNullOrWhiteSpace($turnId)) {
                     $active.phase = "stopping-shared-broker"

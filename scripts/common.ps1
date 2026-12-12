@@ -11,8 +11,17 @@ function Write-CoReviewJson {
     try {
         $json = ConvertTo-Json -InputObject $Value -Depth 30 -ErrorAction Stop
         [IO.File]::WriteAllText($temp, $json, [Text.UTF8Encoding]::new($false))
-        if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temp, $Path, [NullString]::Value) }
-        else { [IO.File]::Move($temp, $Path) }
+        for ($retry=0; ; $retry++) {
+            try {
+                if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temp, $Path, [NullString]::Value) }
+                else { [IO.File]::Move($temp, $Path) }
+                break
+            } catch [IO.IOException] {
+                # Ordinary readers may temporarily deny delete sharing on Windows.
+                if ($retry -ge 40) { throw }
+                Start-Sleep -Milliseconds 50
+            }
+        }
     } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
 }
 
@@ -899,7 +908,7 @@ function Start-CoReviewListener {
     if ($meta.mode -eq "build") {
         . (Join-Path $PSScriptRoot "worktrees.ps1")
         . (Join-Path $PSScriptRoot "build.ps1")
-        Assert-BuildMetadata $meta $PairId
+        Assert-BuildMetadata $meta $PairId -Startup
     }
     if ([string]::IsNullOrWhiteSpace($WindowMode)) { $WindowMode = [string]$meta.window_mode }
     $processWindowStyle = Resolve-CoReviewWindowStyle -WindowMode $WindowMode

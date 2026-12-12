@@ -51,6 +51,10 @@ public static class $typeName {
         return value.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "\\r").Replace("\n", "\\n");
     }
     public static int Main(string[] args) {
+        if (args.Length == 1 && args[0] == "test-child") {
+            for (int i=0; i<200; i++) { File.AppendAllText("heartbeat.txt","x"); Thread.Sleep(100); }
+            return 0;
+        }
         if (args.Length == 1 && args[0] == "--version") {
             Console.WriteLine("codex-cli $Version-test");
             return 0;
@@ -125,7 +129,17 @@ public static class $typeName {
                         }
                         if (File.Exists(script+".edit")) {
                             string edit = File.ReadAllText(script+".edit");
-                            if (edit == "delete") File.Delete("tracked.txt");
+                            if (edit == "hang" || edit == "exit") {
+                                var server = System.Diagnostics.Process.GetCurrentProcess();
+                                var child = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(server.MainModule.FileName, "test-child") {
+                                    UseShellExecute = false, CreateNoWindow = true
+                                });
+                                File.WriteAllText(script+".pids",server.Id + "," + child.Id);
+                                if (edit == "exit") { Thread.Sleep(500); return 6; }
+                                Thread.Sleep(30000);
+                            }
+                            if (edit == "restore") File.WriteAllText("tracked.txt","before");
+                            else if (edit == "delete") File.Delete("tracked.txt");
                             else File.AppendAllText(edit == "new" ? "new.txt" : "tracked.txt", "fake change\n");
                         }
                     }
@@ -1485,6 +1499,8 @@ function Invoke-BuildFixture {
         & git -C $repo add -- .
         & git -C $repo -c user.name=Test -c user.email=test@example.com commit -qm base
         if ($LASTEXITCODE) { throw "Could not initialize build fixture" }
+        & git -C $repo config user.name "Fixture Author"
+        & git -C $repo config user.email fixture@example.com
         $create = @{ Mode="build"; ProjectCwd=$taskDir; CodexBin=$buildFake; Task="original $unicode"; NoSpawn=$true
             RulesFile=@($ruleName,$external); AcceptanceCriteria="observable"; OutOfScope="excluded" }
         if (!$NoPair) {
@@ -1525,7 +1541,7 @@ function Test-BuildDialogue {
             $saved = Get-Content "$capture\$i.state" -Raw -Encoding UTF8 | ConvertFrom-Json
             Assert-True ($saved.codex_thread_id -ceq $r.threadId -and $r.threadId -eq "fake-app-thread") "identity saved before execution"
             Assert-True ($r.approvalPolicy -eq "never" -and $r.outputSchema.additionalProperties -eq $false -and
-                ($r.outputSchema.required -join ',') -eq "kind,body" -and ($r.outputSchema.properties.kind.enum -join ',') -eq "question,plan,ready,done,blocked") "schema on each turn"
+                ($r.outputSchema.required -join ',') -eq "kind,body" -and ($r.outputSchema.properties.kind.enum -join ',') -eq $(if ($i -lt 3) {"question,plan,blocked"} else {"question,ready,blocked"})) "schema on each turn"
             if ($i -lt 3) { Assert-True ($r.sandboxPolicy.type -eq "readOnly") "planning read-only" }
             else {
                 Assert-True ($r.sandboxPolicy.type -eq "workspaceWrite" -and $r.sandboxPolicy.networkAccess -eq $false -and
@@ -1538,7 +1554,7 @@ function Test-BuildDialogue {
         }
         Assert-True ($requests[4].input[0].text.Contains("adjust decision $unicode") -and $requests[4].input[0].text.Contains($q2.content)) "decisions and question after reconnect"
         Assert-True ((& git -C $meta.worktree_path rev-parse HEAD) -eq $meta.base_commit) "ready never commits"
-        Assert-BuildFailure { & "$Scripts\send-worker.ps1" -WorkerId $id -Type accept } "not yet available"
+        Assert-BuildFailure { & "$Scripts\send-worker.ps1" -WorkerId $id -Type accept } "CandidateTree"
         $launches = @(Get-Content "$capture\launches" -Encoding UTF8 | ForEach-Object { $_ | ConvertFrom-Json })
         Assert-True ($launches.Count -eq 4) "one config probe and one dedicated builder per listener"
         foreach ($read in @(Get-BuildTestRequests "config/read")) {
@@ -1672,7 +1688,7 @@ function Test-BuildProtocol {
         $turns = @(Get-BuildTestRequests)
         Assert-True ($turns.Count -eq 3 -and $turns[2].sandboxPolicy.type -eq "readOnly" -and
             $turns[2].clientUserMessageId -ne $turns[1].clientUserMessageId -and
-            $turns[2].input[0].text.Contains("binding $unicode") -and $turns[2].outputSchema -and
+            $turns[2].input[0].text.Contains("binding $unicode") -and ($turns[2].outputSchema.properties.kind.enum -join ',') -eq "question,ready,blocked" -and
             (Get-BuildTestState).completed_turns -eq 3) "one format repair preserves candidate"
     }
     Invoke-BuildFixture {
@@ -1776,6 +1792,31 @@ function Test-BuildThreadIdentity {
     }
 }
 
+function Test-BuildTurnTermination {
+    foreach ($scenarioName in "timeout","cancel","exit") {
+        Invoke-BuildFixture {
+            $cancel = $scenarioName -eq "cancel"
+            $behavior = if ($scenarioName -eq "exit") { "exit" } else { "hang" }
+            Set-BuildScript @("plan","ready:$behavior")
+            $plan = Invoke-BuildTestAction task $null plan
+            $limit = if ($cancel) { 15 } else { 2 }
+            $sent = & "$Scripts\send-worker.ps1" -WorkerId $id -Type go -InReplyTo $plan.id -Message go -TurnTimeoutSec $limit
+            if ($cancel) {
+                for ($i=0; $i -lt 100 -and !(Test-Path "$capture\1.pids"); $i++) { Start-Sleep -Milliseconds 100 }
+                Start-Sleep -Milliseconds 300
+                & "$Scripts\cancel-worker.ps1" -WorkerId $id -MessageId $sent | Out-Null
+            }
+            $reply = & "$Scripts\recv-worker.ps1" -WorkerId $id -InReplyTo $sent -Wait -UntilFinal -TimeoutSec 25 | ConvertFrom-Json
+            foreach ($number in ((Get-Content "$capture\1.pids") -split ',')) {
+                Assert-True (!(Get-Process -Id $number -ErrorAction SilentlyContinue)) "server and child gone before publication"
+            }
+            Start-Sleep -Milliseconds 400
+            Assert-True ($reply.error -match 'timed out|cancelled|connection closed|connection exited' -and $reply.guard.measurement_ok -and $reply.guard.changed_lines -gt 0 -and
+                $reply.candidate_tree -ceq (Get-CoReviewCandidateTree $meta $pair.pair_dir)) "stable candidate after stop: $($reply.error)"
+        }
+    }
+}
+
 function Test-BuildHostControls {
     Invoke-BuildFixture -NoPair {
         $original = [Console]::InputEncoding
@@ -1800,7 +1841,16 @@ function Test-BuildHostControls {
         Assert-True ((Get-CoReviewAppServerBrokerStatePath $buildFake) -match 'broker-leaf-v2-') "old brokers excluded"
         $file = Join-Path $root "atomic.json"
         Write-CoReviewJson $file @{nested=@(@{deep=@{body=$unicode}})}
-        $reader = [IO.File]::OpenRead($file)
+        $reader = [IO.File]::Open($file,"Open","Read","ReadWrite")
+        $release = [PowerShell]::Create()
+        try {
+            [void]$release.AddScript('param($file) Start-Sleep -Milliseconds 300; $file.Dispose()').AddArgument($reader)
+            $pending = $release.BeginInvoke()
+            Write-CoReviewJson $file @{nested=@(@{deep=@{body=$unicode}}); retried=$true}
+            $release.EndInvoke($pending)
+            Assert-True (([IO.File]::ReadAllText($file) | ConvertFrom-Json).retried) "atomic replacement waits for reader"
+        } finally { $reader.Dispose(); $release.Dispose() }
+        $reader = [IO.File]::Open($file,"Open","Read","ReadWrite")
         try { Assert-BuildFailure { Write-CoReviewJson $file @{broken=$true} } ".+" }
         finally { $reader.Dispose() }
         $value = [IO.File]::ReadAllText($file) | ConvertFrom-Json
@@ -1808,7 +1858,233 @@ function Test-BuildHostControls {
     }
 }
 
+function Test-BuildCommitRecovery {
+    foreach ($stage in "prepared","recorded","advanced","completed","mismatch","interrupted") {
+        Invoke-BuildFixture {
+            $w = $meta.worktree_path
+            $p = $pair.pair_dir
+            $state = Get-BuildTestState
+            [IO.File]::WriteAllText("$w\new.txt","reviewed")
+            $state.last_guard = Measure-BuildCandidate $meta $p
+            $tree = $state.last_guard.candidate_tree
+            $state.phase = "finalization"
+            $state.completed_turns = $meta.max_turns
+            $state.last_ready = @{id="cdx-0002"; candidate_tree=$tree}
+            $state.last_processed = "msg-0003"
+            $a = @{request_id="msg-0003"; ready_id="cdx-0002"; tree=$tree; base=$meta.base_commit
+                branch=$meta.worktree_branch; message="reviewed`n"; hashes=$state.effective_rules.sha256}
+            $state.acceptance = $a
+            $key = [guid]::NewGuid().ToString("N")
+            $prep = Join-Path $p "prepare-$key"
+            $state.commit_intent = @{key=$key; reply_id="cdx-0003"; body="handoff"}
+            $line = @{id="msg-0003"; type="accept"; in_reply_to=$a.ready_id; candidate_tree=$tree; commit_message=$a.message} | ConvertTo-Json -Compress
+            [IO.File]::WriteAllText("$p\to-codex.jsonl","$line`n")
+            $state.inbox_offset = (Get-Item "$p\to-codex.jsonl").Length
+            Write-CoReviewJson "$p\active-turn.json" @{message_id="msg-0003"}
+            if ($stage -eq "interrupted") {
+                $state.commit_intent = $null
+                $state.last_processed = "msg-0002"
+                $state.inbox_offset = 0
+            } else {
+                New-BuildPreparation $w $prep $a
+                $sha = Get-BuildPreparedCommit $w $prep $a
+                if ($stage -eq "mismatch") { $a.message = "other`n" }
+                if ($stage -in "recorded","advanced","completed") { $state.commit_sha = $sha }
+                if ($stage -in "advanced","completed") {
+                    [void](Invoke-CoReviewGit $w @("update-ref","refs/heads/$($a.branch)",$sha,$a.base))
+                }
+                if ($stage -eq "completed") {
+                    [void](Invoke-CoReviewGit $w @("read-tree",$tree))
+                    $state.phase = "done"
+                    $state.last_build_reply_id = "cdx-0003"
+                }
+            }
+            Write-CoReviewJson "$p\state.json" $state
+            & "$Scripts\ensure-pair.ps1" -PairId $id -Json | Out-Null
+            $reply = & "$Scripts\recv-worker.ps1" -WorkerId $id -InReplyTo msg-0003 -Wait -UntilFinal -TimeoutSec 15 | ConvertFrom-Json
+            $head = Invoke-CoReviewGit $w @("rev-parse","HEAD")
+            if ($stage -in "mismatch","interrupted") {
+                Assert-True ($reply.type -eq "error" -and $head -ceq $meta.base_commit) "refuse $stage"
+            } else {
+                Assert-True ($reply.state -eq "done" -and $reply.commit_sha -ceq $sha -and $head -ceq $sha -and
+                    (Get-BuildTestState).commit_sha -ceq $sha -and !(Test-Path $prep)) "recover $stage without re-commit: $($reply.error)"
+                Assert-True (!(Invoke-CoReviewGit $w @("status","--porcelain"))) "recovered index"
+                if ($stage -eq "completed") {
+                    & "$Scripts\end-worker.ps1" -WorkerId $id | Out-Null
+                    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$Scripts\codex-listener.ps1" -PairId $id | Out-Null
+                    Assert-True ($LASTEXITCODE -eq 0 -and @(Get-Content "$p\to-claude.jsonl").Count -eq 1) "no duplicate done on second recovery"
+                }
+            }
+            Assert-True (!(Test-Path "$capture\rpc") -and (Get-BuildTestState).completed_turns -eq $meta.max_turns) "no inference on restart"
+        }
+    }
+}
+
+function Test-BuildGuard {
+    Invoke-BuildFixture {
+        $w = $meta.worktree_path
+        $dir = $meta.project_cwd
+        $idx = & git -C $w rev-parse --path-format=absolute --git-path index
+        $hash = (Get-FileHash -LiteralPath $idx).Hash
+        [IO.File]::Move("$dir\tracked.txt","$dir\$unicode.txt")
+        [IO.File]::WriteAllText("$w\tests.ps1","a`nb`n")
+        [IO.File]::WriteAllText("$w\empty.txt","")
+        $meta.max_changed_lines = 4
+        $guard = Measure-BuildCandidate $meta $pair.pair_dir
+        Assert-True ($guard.passed -and $guard.additions -eq 3 -and $guard.deletions -eq 1) "rename both sides, tests, new file and exact size"
+        Assert-True ((Get-FileHash -LiteralPath $idx).Hash -eq $hash) "candidate leaves real index untouched"
+        $meta.max_changed_lines = 3
+        Assert-True (!(Measure-BuildCandidate $meta $pair.pair_dir).passed) "one over"
+        $meta.max_changed_lines = 0
+        Assert-True ((Measure-BuildCandidate $meta $pair.pair_dir).passed) "size disabled"
+        $meta.forbid_paths = @('/*.txt','**\TR?CKED.txt','**/*.PS1')
+        $bad = Measure-BuildCandidate $meta $pair.pair_dir
+        Assert-True (!$bad.passed -and $bad.forbidden_paths.Count -eq 3 -and $bad.forbidden_paths -contains "sub folder/tracked.txt" -and
+            $bad.forbidden_paths -contains "empty.txt" -and $bad.forbidden_paths -contains "tests.ps1") "root anchoring, **, case, slashes and deleted path"
+        $meta.forbid_paths = @('SUB FOLDER/**')
+        Assert-True ((Measure-BuildCandidate $meta $pair.pair_dir).forbidden_paths -contains "sub folder/$unicode.txt") "unicode rename target"
+        $meta.forbid_paths = @()
+        [IO.File]::WriteAllBytes("$w\binary.dat",[byte[]](0,1,2))
+        $bad = Measure-BuildCandidate $meta $pair.pair_dir
+        Assert-True (!$bad.passed -and $bad.binary_paths[0] -eq "binary.dat") "binary blocked even with size disabled"
+        $meta.allow_binary = $true
+        Assert-True ((Measure-BuildCandidate $meta $pair.pair_dir).passed) "allow binary"
+        $cache = New-Item -ItemType Directory -Force -Path "$dir\Microsoft\Windows\PowerShell\ModuleAnalysisCache"
+        Assert-BuildFailure { Measure-BuildCandidate $meta $pair.pair_dir } "ModuleAnalysisCache"
+        & git -C $w add tests.ps1
+        Assert-BuildFailure { Measure-BuildCandidate $meta $pair.pair_dir } "real index"
+        $meta.base_commit = "0"*40
+        Assert-BuildFailure { Get-CoReviewCandidateTree $meta $pair.pair_dir } "failed"
+    }
+    Invoke-BuildFixture {
+        $n = [char]0
+        $path = "file`t$unicode`n "
+        $sha = $meta.base_commit
+        $meta.forbid_paths = @("file*")
+        $raw = ":100644 100755 $sha $sha M$n$path$n"
+        $stat = "0`t0`t$path$n"
+        $mode = ConvertFrom-BuildDiff $stat $raw $meta
+        Assert-True (!$mode.passed -and $mode.mode_changes[0] -ceq $path -and $mode.changed_lines -eq 0) "mode-only and intact tabs/newlines"
+        $meta.forbid_paths = @()
+        $meta.allow_binary = $true
+        Assert-True (!(ConvertFrom-BuildDiff $stat ($raw.Replace("100755","160000")) $meta).passed) "changed gitlink"
+        foreach ($broken in @("",$stat.TrimEnd($n),"-`t0`t$path$n","a`t1`t$path$n",($stat+$stat),"1`t1`tother$n")) {
+            Assert-BuildFailure { ConvertFrom-BuildDiff $broken $raw $meta } "Git"
+        }
+        Assert-BuildFailure { ConvertFrom-BuildDiff $stat $raw.TrimEnd($n) $meta } "Incomplete"
+        Assert-BuildFailure { ConvertTo-BuildPathRegex "../outside" } "Invalid"
+    }
+    Invoke-BuildFixture {
+        $meta.max_changed_lines = 1
+        Write-CoReviewJson $metaPath $meta
+        Set-BuildScript @("plan","ready:tracked","ready:restore","blocked","plan")
+        $plan = Invoke-BuildTestAction task $null plan
+        $blocked = Invoke-BuildTestAction go $plan blocked
+        Assert-True (!$blocked.guard.passed -and $blocked.guard.changed_lines -eq 2 -and !(Get-BuildTestState).last_ready) "current ready gated"
+        Assert-BuildFailure { Invoke-TestAccept $blocked } "invalid"
+        $good = Invoke-BuildTestAction fix $blocked ready
+        Assert-True ($good.guard.passed -and $good.guard.max_changed_lines -eq 1) "explicit remediation without widening"
+        $stop = Invoke-BuildTestAction fix $good blocked
+        $next = Invoke-BuildTestAction adjust $stop plan
+        $state = Get-BuildTestState
+        $last = @(Get-BuildTestRequests)[-1]
+        Assert-True (!$state.last_ready -and !$state.approved_plan -and !$state.acceptance -and
+            $last.sandboxPolicy.type -eq "readOnly" -and $last.input[0].text -notmatch "Rules refreshed|Rules reloaded") "plain adjust after blocked"
+    }
+}
+
+function Invoke-TestAccept {
+    param($Ready)
+    & "$Scripts\ask-worker.ps1" -WorkerId $id -Type accept -CandidateTree $Ready.candidate_tree -InReplyTo $Ready.id -CommitMessage "accept $unicode" -TimeoutSec 25 -AllowErrorReply
+}
+
+function Test-BuildAcceptance {
+    Invoke-BuildFixture {
+        Set-BuildScript @("plan","ready:tracked","ready:new","ready:tracked","bad","done")
+        $plan = Invoke-BuildTestAction task $null plan
+        $first = Invoke-BuildTestAction go $plan ready
+        $second = Invoke-BuildTestAction fix $first ready
+        $ready = Invoke-BuildTestAction fix $second ready
+        $tree = $ready.candidate_tree
+        Assert-True ((& git -C $meta.worktree_path rev-parse HEAD) -ceq $meta.base_commit -and $ready.guard.passed) "no intermediate commit"
+        Assert-BuildFailure { Invoke-TestAccept $first } "Stale"
+        Assert-BuildFailure { & "$Scripts\send.ps1" -PairId $id -Type accept -InReplyTo $ready.id -CandidateTree $second.candidate_tree -CommitMessage x } "CandidateTree"
+        $accept = @{WorkerId=$id; Type="accept"; InReplyTo=$ready.id; CandidateTree=$tree}
+        Assert-BuildFailure { & "$Scripts\send-worker.ps1" @accept } "exactly one"
+        Assert-BuildFailure { & "$Scripts\send-worker.ps1" @accept -CommitMessage " " } "nonempty"
+        Assert-BuildFailure { & "$Scripts\ask-worker.ps1" @accept -CommitMessage x -CommitMessageFile y } "exactly one"
+        $text = "reviewed $unicode`n`nmore details"
+        [IO.File]::WriteAllText("$root\message",$text)
+        $done = & "$Scripts\ask-worker.ps1" @accept -CommitMessageFile "$root\message" -TimeoutSec 25
+        $state = Get-BuildTestState
+        $sha = $done.commit_sha
+        $checkout = $meta.worktree_path
+        Assert-True ($done.state -eq "done" -and $done.guard.passed -and $done.candidate_tree -ceq $tree -and
+            $state.phase -eq "done" -and $sha -ceq $state.commit_sha -and $sha -ceq (& git -C $checkout rev-parse HEAD)) "verified done SHA"
+        Assert-True ((Invoke-CoReviewGit $checkout @("log","-1","--format=%P %T %an %cn%n%B")) -ceq
+            "$($meta.base_commit) $tree Fixture Author Fixture Author`n$text") "one reviewed commit with configured attribution and exact message"
+        Assert-True (!(Invoke-CoReviewGit $checkout @("status","--porcelain")) -and !(Test-Path "$($pair.pair_dir)\prepare-*")) "clean index and no preparation"
+        $requests = @(Get-BuildTestRequests)
+        foreach ($i in 4,5) {
+            $saved = Get-Content "$capture\$i.state" -Encoding UTF8 -Raw | ConvertFrom-Json
+            Assert-True ($requests[$i].sandboxPolicy.type -eq "readOnly" -and
+                ($requests[$i].outputSchema.properties.kind.enum -join ',') -eq "done,blocked" -and
+                $saved.acceptance.tree -ceq $tree -and !$saved.commit_intent) "read-only acceptance and repair"
+        }
+        Assert-True ($state.completed_turns -eq 6) "charged finalization and repair"
+        Assert-BuildFailure { Invoke-TestAccept $ready } "terminal"
+    }
+    Invoke-BuildFixture {
+        Set-BuildScript @("plan","ready:new","ready","done:tracked")
+        $plan = Invoke-BuildTestAction task $null plan
+        $ready = Invoke-BuildTestAction go $plan ready
+        [IO.File]::WriteAllText("$($meta.project_cwd)\extra.txt","outside change")
+        $blocked = Invoke-TestAccept $ready
+        Assert-True ($blocked.state -eq "blocked" -and $blocked.candidate_tree -cne $ready.candidate_tree -and
+            @(Get-BuildTestRequests).Count -eq 2) "stale candidate invalidated before inference"
+        $fresh = Invoke-BuildTestAction fix $blocked ready
+        $failed = Invoke-TestAccept $fresh
+        Assert-True ($failed.error -match "changed the candidate" -and !$failed.guard.passed -and
+            (& git -C $meta.worktree_path rev-parse HEAD) -ceq $meta.base_commit) "finalization mutation gates current done"
+    }
+    Invoke-BuildFixture {
+        Set-BuildScript @("plan","ready:new","blocked","ready","bad","bad")
+        $plan = Invoke-BuildTestAction task $null plan
+        $ready = Invoke-BuildTestAction go $plan ready
+        $stop = Invoke-TestAccept $ready
+        Assert-True ($stop.state -eq "blocked" -and !(Get-BuildTestState).acceptance) "finalization can decline acceptance"
+        $fresh = Invoke-BuildTestAction fix $stop ready
+        $failed = Invoke-TestAccept $fresh
+        Assert-True ($failed.error -match "Malformed" -and !(Get-BuildTestState).commit_intent -and
+            (& git -C $meta.worktree_path rev-parse HEAD) -ceq $meta.base_commit) "malformed finalization never commits"
+    }
+    foreach ($hook in "exit 1","echo unexpected > surprise.txt`ngit add surprise.txt") {
+        Invoke-BuildFixture {
+            Set-BuildScript @("plan","ready:new","done")
+            $plan = Invoke-BuildTestAction task $null plan
+            $ready = Invoke-BuildTestAction go $plan ready
+            [IO.File]::WriteAllText("$repo\.git\hooks\pre-commit","#!/bin/sh`n$hook`n")
+            $errorReply = Invoke-TestAccept $ready
+            Assert-True ($errorReply.error -match "commit requires inspection" -and !$errorReply.commit_sha -and
+                (& git -C $meta.worktree_path rev-parse HEAD) -ceq $meta.base_commit -and
+                (Get-CoReviewCandidateTree $meta $pair.pair_dir) -ceq $ready.candidate_tree) "hook failure or restaging never advances worker"
+        }
+    }
+}
+
 $TestGroups = [ordered]@{
+    BuildRecovery = {
+        $buildFake = New-FakeCodex -Directory (Join-Path $suiteRoot "recovery fake") -SupportsAppServer
+        Test-BuildCommitRecovery
+    }
+    BuildGuard = {
+        $buildFake = New-FakeCodex -Directory (Join-Path $suiteRoot "guard fake") -SupportsAppServer
+        Test-BuildGuard
+    }
+    BuildAcceptance = {
+        $buildFake = New-FakeCodex -Directory (Join-Path $suiteRoot "accept fake") -SupportsAppServer
+        Test-BuildAcceptance
+    }
     Build = {
         $buildFake = New-FakeCodex -Directory (Join-Path $suiteRoot "build fake") -SupportsAppServer
         Test-BuildDialogue
@@ -1820,6 +2096,7 @@ $TestGroups = [ordered]@{
     BuildTransport = {
         $buildFake = New-FakeCodex -Directory (Join-Path $suiteRoot "transport fake") -SupportsAppServer
         Test-BuildHostControls
+        Test-BuildTurnTermination
         Test-BuildThreadIdentity
     }
     BinaryResolution = { Test-CodexBinaryResolution }

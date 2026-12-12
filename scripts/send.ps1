@@ -4,6 +4,9 @@
 param(
     [Parameter(Mandatory=$true)][string]$PairId,
     [Parameter(ParameterSetName="Inline")][string]$Message,
+    [Parameter(ParameterSetName="Accept")][string]$CandidateTree,
+    [Parameter(ParameterSetName="Accept")][string]$CommitMessage,
+    [Parameter(ParameterSetName="Accept")][string]$CommitMessageFile,
     [string]$Type = "request",
     [Parameter(Mandatory=$true, ParameterSetName="File")][string]$MessageFile,
     [string]$Model = "",
@@ -23,7 +26,18 @@ $pairDir = Get-PairDir -PairId $PairId -MustExist
 $meta = Get-NormalizedPairMetadata -PairDir $pairDir
 if ($meta.mode -eq "build") {
     . (Join-Path $PSScriptRoot "build.ps1")
-    if ($Type -eq "accept") { throw "Build acceptance is not yet available. The candidate guard and host commit are required first." }
+    if ($Type -eq "accept") {
+        if (!$CandidateTree) { throw "Build acceptance requires -CandidateTree and -InReplyTo" }
+        if ($PSBoundParameters.ContainsKey("CommitMessage") -eq $PSBoundParameters.ContainsKey("CommitMessageFile")) {
+            throw "Supply exactly one of -CommitMessage or -CommitMessageFile"
+        }
+        if ($PSBoundParameters.ContainsKey("CommitMessageFile")) {
+            $path = (Get-Item -LiteralPath $CommitMessageFile -ErrorAction Stop).FullName
+            $CommitMessage = [Text.UTF8Encoding]::new($false,$true).GetString([IO.File]::ReadAllBytes($path)).TrimStart([char]0xfeff)
+        }
+        $CommitMessage = ($CommitMessage -replace '\r\n?',"`n").TrimEnd([char]10) + "`n"
+        $Message = "Finalize the reviewed candidate $CandidateTree read-only."
+    } elseif ($PSCmdlet.ParameterSetName -eq "Accept") { throw "Commit parameters require -Type accept" }
     if ($Queue -or $Model -or $Reasoning) { throw "Build cannot queue or override its model or reasoning" }
     if ($Type -eq "task" -and !$MessageFile -and !$Message) { $Message = $meta.original_task }
 } elseif ((!$Message -and !$MessageFile) -or $InReplyTo -or $RefreshRules) {
@@ -120,6 +134,10 @@ try {
     if ($TurnTimeoutSec -gt 0) { $msgObj.turn_timeout_sec = $TurnTimeoutSec }
     if ($meta.mode -eq "build") {
         $latestState = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+        if ($Type -eq "accept") {
+            $msgObj.candidate_tree = $CandidateTree
+            $msgObj.commit_message = $CommitMessage
+        }
         $msgObj.in_reply_to = $InReplyTo
         $msgObj.refresh_rules = [bool]$RefreshRules
         [void](Get-BuildPhase $meta $latestState $msgObj)

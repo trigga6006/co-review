@@ -31,7 +31,10 @@ New-Item -ItemType Directory -Path $cancelDir -Force | Out-Null
 $stopped = $false
 $cancellationUnconfirmed = $false
 if ($null -ne $active -and [string]$active.message_id -eq $MessageId) {
-    if ([string]$active.backend -eq "app-server" -and [string]$active.connection_mode -eq "shared") {
+    if ($active.build) {
+        # Let the dedicated listener stop and verify its own process tree before measuring.
+        $cancellationUnconfirmed = $true
+    } elseif ([string]$active.backend -eq "app-server" -and [string]$active.connection_mode -eq "shared") {
         # turn/start is asynchronous, so cancellation can race the response that supplies
         # the turn id. Wait for that durable marker instead of issuing an invalid interrupt.
         $turnIdDeadline = (Get-Date).AddSeconds($TurnIdWaitSec)
