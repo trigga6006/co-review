@@ -1991,6 +1991,17 @@ function Test-BuildGuard {
         Assert-True (!$state.last_ready -and !$state.approved_plan -and !$state.acceptance -and
             $last.sandboxPolicy.type -eq "readOnly" -and $last.input[0].text -notmatch "Rules refreshed|Rules reloaded") "plain adjust after blocked"
     }
+    Invoke-BuildFixture {
+        $meta.max_changed_lines = 1
+        Write-CoReviewJson $metaPath $meta
+        Set-BuildScript @("plan","ready:tracked","plan","ready:restore")
+        $plan = Invoke-BuildTestAction task $null plan
+        $blocked = Invoke-BuildTestAction go $plan blocked
+        $revised = Invoke-BuildTestAction adjust $blocked plan
+        Assert-True (!$blocked.guard.passed -and !$revised.guard.passed -and $revised.candidate_tree -ceq $blocked.candidate_tree) "replan with the same over-limit candidate"
+        $ready = Invoke-BuildTestAction go $revised ready
+        Assert-True ($ready.guard.passed -and $ready.guard.changed_lines -eq 0) "approved remediation restores the candidate"
+    }
 }
 
 function Invoke-TestAccept {

@@ -657,7 +657,7 @@ function Invoke-BuildDispatch {
             throw $State.integrity_error
         }
         if ($failure) { throw $failure }
-        if (!$State.last_guard.passed) {
+        if (!$State.last_guard.passed -and $reply.kind -in @("ready","done")) {
             return [pscustomobject]@{kind="blocked"; phase=$phase; body="Host guard: $($State.last_guard.violations -join ', '). $($reply.kind) $($reply.body)"}
         }
         if ($final) { [void](Read-BuildRules $meta $State $Message) }
