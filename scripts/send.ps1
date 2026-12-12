@@ -44,11 +44,12 @@ if ($meta.mode -eq "build") {
     throw "Supply Message or MessageFile. InReplyTo and RefreshRules require build mode."
 }
 $statePath = Join-Path $pairDir "state.json"
+$limit = Get-CoReviewTurnLimit $meta $Type
 if ([int]$meta.max_turns -gt 0 -and (Test-Path -LiteralPath $statePath -PathType Leaf)) {
     try {
         $turnState = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
         $completedTurns = if ($null -ne $turnState.PSObject.Properties["completed_turns"]) { [int]$turnState.completed_turns } else { 0 }
-        if ($completedTurns -ge [int]$meta.max_turns) {
+        if ($completedTurns -ge $limit) {
             throw "Worker $PairId reached its turn limit ($($meta.max_turns)) and has retired. Start a fresh worker for a new responsibility."
         }
     } catch {
@@ -105,7 +106,7 @@ try {
                 if ($null -ne $latestState.PSObject.Properties["completed_turns"]) { $completedTurns = [int]$latestState.completed_turns }
             } catch {}
         }
-        if (($completedTurns + $pendingCount) -ge [int]$meta.max_turns) {
+        if (($completedTurns + $pendingCount) -ge $limit) {
             throw "Worker $PairId has no unreserved turn budget remaining ($completedTurns completed, $pendingCount active or queued, limit $($meta.max_turns)). Start a fresh worker instead of queueing work that cannot run."
         }
     }

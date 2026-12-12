@@ -49,7 +49,7 @@ if ($null -ne $active -and [string]$active.message_id -eq $MessageId) {
         if (-not [string]::IsNullOrWhiteSpace([string]$active.turn_id)) {
             $meta = Get-NormalizedPairMetadata -PairDir $pairDir
             Interrupt-CoReviewAppServerTurn -CodexBin ([string]$active.codex_bin) -WorkingDirectory ([string]$meta.project_cwd) -ThreadId ([string]$active.thread_id) -TurnId ([string]$active.turn_id)
-            $stopped = $true
+            $cancellationUnconfirmed = $true # Interrupt acknowledgement is not completion.
         } elseif ([string]$active.phase -eq "shared-broker-stopped") {
             $stopped = $true
         } else {
@@ -65,6 +65,7 @@ if ($null -ne $active -and [string]$active.message_id -eq $MessageId) {
     } else {
         [int]$processId = 0
         if ([int]::TryParse([string]$active.process_pid, [ref]$processId) -and $processId -gt 0 -and $null -ne (Get-Process -Id $processId -ErrorAction SilentlyContinue)) {
+            if (!$active.process_started -or (Get-Process -Id $processId).StartTime.ToUniversalTime().ToString("o") -cne $active.process_started) { throw "Cannot verify active process identity" }
             Stop-CoReviewProcessTree -ProcessId $processId
             $stopped = $true
         }

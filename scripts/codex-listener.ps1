@@ -170,8 +170,18 @@ function Write-Log {
 function Get-State {
     if (Test-Path $stateFile) {
         $loaded = Get-Content $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+        if ((Test-CoReviewWriter $workerMode) -and $schemaVersion -ge 2 -and
+            (!$loaded.PSObject.Properties["last_processed"] -or $loaded.completed_turns -notmatch '^\d+$' -or $loaded.inbox_offset -notmatch '^\d+$')) { throw "Invalid writer state" }
         if ($workerMode -eq "build") {
-            if (!$loaded.phase) { throw "Invalid build state" }
+            foreach ($field in "successful_turns","failed_requests","cancelled_requests","rejected_requests") {
+                if (!$loaded.PSObject.Properties[$field]) { $loaded | Add-Member $field 0 }
+            }
+            if ($loaded.task_started -isnot [bool] -or $loaded.effective_rules -isnot [array] -or
+                ($loaded.task_started -and !$loaded.last_build_reply_id) -or
+                ($loaded.phase -eq "awaiting_review" -and !$loaded.writable_request -and (!$loaded.last_ready -or !$loaded.approved_plan)) -or
+                ($loaded.phase -eq "awaiting_plan_approval" -and !$loaded.pending_plan) -or
+                $loaded.phase -notin "planning","awaiting_plan_approval","implementing","awaiting_review","finalization","done","ended" -or
+                ($loaded.task_started -and !$loaded.codex_thread_id) -or !$loaded.phase) { throw "Invalid build state" }
             foreach ($field in "acceptance","commit_intent","commit_sha") {
                 if (!$loaded.PSObject.Properties[$field]) { $loaded | Add-Member $field $null }
             }
@@ -181,12 +191,13 @@ function Get-State {
         if ($null -eq $loaded.PSObject.Properties['codex_thread_id']) { $loaded | Add-Member codex_thread_id $null -Force }
         return $loaded
     }
-    if ($workerMode -eq "build") { throw "Missing build state" }
+    if (Test-CoReviewWriter $workerMode) { throw "Missing writer state" }
     return [PSCustomObject]@{ last_processed = $null; codex_session_id = $null; codex_thread_id = $null; inbox_offset = 0; msg_counter = 0; completed_turns = 0 }
 }
 
 function Save-State {
     param($state)
+    $ErrorActionPreference = "Stop"
     Write-CoReviewJson $stateFile $state
 }
 
@@ -195,7 +206,7 @@ function New-ReplyId {
     return "cdx-{0:D4}" -f $cnt
 }
 
-function Append-Reply {
+function New-TerminalReply {
     param([string]$InReplyTo, [string]$Content, [string]$ErrMsg = "", [string]$ReplyId, $BuildResult)
     if (!$ReplyId) { $ReplyId = New-ReplyId }
     $obj = @{
@@ -216,15 +227,23 @@ function Append-Reply {
         $obj.candidate_tree = $script:currentGuard.candidate_tree
         if ($BuildResult.kind -eq "done") { $obj.commit_sha = $BuildResult.commit_sha }
     }
-    $line = $obj | ConvertTo-Json -Compress -Depth 10
+    return $obj
+}
+
+function Append-Reply {
+    param($Record)
+    $ErrorActionPreference = "Stop"
+    $line = $Record | ConvertTo-Json -Compress -Depth 10
     [System.IO.File]::AppendAllText($toClaude, ($line + [Environment]::NewLine), [System.Text.UTF8Encoding]::new($false))
     Signal-CoReviewChannel -PairId $PairId -Channel "outbox"
-    return $replyId
+    return $Record.id
 }
 
 function Read-NewIncoming {
     param([string]$LastId, [long]$Offset = 0)
+    $ErrorActionPreference = "Stop"
     $tail = Read-CoReviewJsonlTail -Path $toCodex -Offset $Offset
+    if ((Test-CoReviewWriter $workerMode) -and ($Offset -gt $tail.file_length -or $tail.records.malformed -contains $true)) { throw "Invalid writer inbox" }
     $records = @($tail.records | Where-Object { $null -ne $_.value })
     if ($Offset -eq 0 -and -not [string]::IsNullOrWhiteSpace($LastId)) {
         $afterIdx = -1
@@ -355,10 +374,11 @@ function Invoke-Codex {
                 message_id = $MessageId
                 listener_pid = $PID
                 process_pid = $proc.Id
+                process_started = $proc.StartTime.ToUniversalTime().ToString("o")
                 started_at = (Get-Date).ToString("o")
                 timeout_sec = $TimeoutSec
-            } | ConvertTo-Json
-            [System.IO.File]::WriteAllText($ActiveTurnFile, $active, [System.Text.UTF8Encoding]::new($false))
+            }
+            Write-CoReviewJson $ActiveTurnFile $active
         }
 
         # Drain JSONL stdout line-by-line so explicitly marked agent updates can
@@ -430,18 +450,18 @@ function Invoke-Codex {
         if (-not $exited) {
             Write-Log "codex exec timed out after ${TimeoutSec}s; killing pid=$($proc.Id)"
             try {
-                & taskkill.exe /PID $proc.Id /T /F | Out-Null
+                Stop-CoReviewProcessTree -ProcessId $proc.Id
             } catch {
-                try { $proc.Kill() } catch {}
+                if (Test-CoReviewWriter $workerMode) { $script:stopForUnconfirmedTurn = $true }
+                throw
             }
-            [void]$proc.WaitForExit(10000)
         }
 
         # Collect stdout/stderr from the background runspaces.
         try {
-            if (-not $stdoutHandle.IsCompleted) { $stdoutPs.Stop() }
+            if (!$stdoutHandle.AsyncWaitHandle.WaitOne(5000)) { $stdoutPs.Stop(); throw "Incomplete legacy stdout" }
             [void]$stdoutPs.EndInvoke($stdoutHandle)
-        } catch {
+            if ($stdoutPs.HadErrors) { throw "Legacy stdout reader failed" }
         } finally {
             $stdoutPs.Dispose()
             $stdoutRunspace.Close()
@@ -458,7 +478,7 @@ function Invoke-Codex {
 
         $stderr = ""
         try {
-            if (-not $stderrHandle.IsCompleted) { $stderrPs.Stop() }
+            if (!$stderrHandle.AsyncWaitHandle.WaitOne(5000)) { $stderrPs.Stop() }
             $stderrResult = $stderrPs.EndInvoke($stderrHandle)
             if ($stderrResult) {
                 $stderr = if ($stderrResult -is [string]) { $stderrResult } else { [string]$stderrResult }
@@ -475,11 +495,10 @@ function Invoke-Codex {
         $extractedSid = $null
         foreach ($l in $stdoutLines) {
             try { $obj = $l | ConvertFrom-Json -ErrorAction Stop } catch { continue }
-            if ($obj.type -eq "thread.started" -and $obj.thread_id) { $extractedSid = $obj.thread_id; break }
-            # Fallbacks for other potential event shapes
-            if ($obj.type -eq "session_configured" -and $obj.session_id) { $extractedSid = $obj.session_id; break }
-            if ($obj.thread_id) { $extractedSid = $obj.thread_id; break }
-            if ($obj.session_id) { $extractedSid = $obj.session_id; break }
+            $sid = if ($obj.type -eq "thread.started") { $obj.thread_id } elseif ($obj.type -eq "session_configured") { $obj.session_id }
+            if ($sid -isnot [string] -or !$sid.Trim()) { continue }
+            if (($SessionId -and $SessionId -cne $sid) -or ($extractedSid -and $extractedSid -cne $sid)) { throw "Legacy thread identity mismatch" }
+            $extractedSid = $sid
         }
 
         # Read last message file (cleanest source of Codex's reply text)
@@ -502,6 +521,7 @@ function Invoke-Codex {
         }
 
         $exitCode = if ($exited) { $proc.ExitCode } else { 124 }
+        if (!$exitCode -and !$extractedSid) { throw "Missing legacy thread identity" }
         $timeoutMsg = if ($exited) { "" } else { "codex exec timed out after ${TimeoutSec}s" }
 
         return [PSCustomObject]@{
@@ -537,7 +557,13 @@ function Stop-FailedBuildTurn {
             if ($live -and $live.StartTime -le $server.ExitTime) { Stop-CoReviewProcessTree -ProcessId $live.Id }
         }
         Stop-CoReviewAppServerClient $client
+        if (Test-Path $activeTurnFile) {
+            $marker = Get-Content $activeTurnFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            $marker.phase = "stopped"
+            Write-CoReviewJson $activeTurnFile $marker
+        }
     } catch {
+        $script:stopForUnconfirmedTurn = $true
         $State.integrity_error = "Build termination unconfirmed: $($_.Exception.Message)"
         $script:currentGuard = $State.last_guard = @{measurement_ok=$false; passed=$false; violations=@($State.integrity_error)}
         throw $State.integrity_error
@@ -575,6 +601,8 @@ function Invoke-BuildDispatch {
         $script:appServerLoadedThreadId = $id
     }
     if ($State.codex_thread_id -cne $script:appServerLoadedThreadId) { throw "Loaded build thread identity mismatch" }
+    $prior = $State | Select-Object phase,pending_plan,approved_plan,last_ready,effective_rules,acceptance
+    if (Test-Path -LiteralPath $cancelMarker) { throw "Build cancelled before dispatch" }
     if ($Message.refresh_rules -or $Message.type -eq "adjust") {
         $State.effective_rules = @($rules | Select-Object path,sha256)
         $State.pending_plan = $State.approved_plan = $State.last_ready = $null
@@ -596,14 +624,17 @@ function Invoke-BuildDispatch {
     }
     for ($attempt = 0; $attempt -le 1; $attempt++) {
         $number = $State.completed_turns + 1
-        if ($meta.max_turns -and $number -gt $meta.max_turns) { throw "Malformed build reply. No turn budget for repair." }
+        if ($meta.max_turns -and $number -gt (Get-CoReviewTurnLimit $meta $Message.type)) { throw "Malformed build reply. No turn budget for repair." }
         if ($attempt) {
             [void](Get-CoReviewBuildServers $script:appServerClient $workDir -VerifyDisabled)
             $rules = @(Read-BuildRules $meta $State $Message)
             $turn.Repair = $true
             $turn.MaxProgressUpdates = 0
         }
-        if (Test-Path -LiteralPath $cancelMarker) { throw "Build cancelled before dispatch" }
+        if (Test-Path -LiteralPath $cancelMarker) {
+            if (!$writable) { foreach ($field in $prior.PSObject.Properties) { $State.($field.Name) = $field.Value } }
+            throw "Build cancelled before dispatch"
+        }
         $previous = $State.last_guard.candidate_tree
         Update-BuildGuard $State
         $before = $State.last_guard.candidate_tree
@@ -621,6 +652,7 @@ function Invoke-BuildDispatch {
                 base=$meta.base_commit; branch=$meta.worktree_branch; hashes=$State.last_ready.rule_hashes}
             Save-State $State
         }
+        $turn.ChargeTo = $number
         $turn.Prompt = New-BuildEnvelope $meta $State $Message $phase $rules $number $TimeoutSec
         if ($attempt) {
             $turn.Prompt += "`nREAD-ONLY FORMAT REPAIR ONLY. Do no work or edits. Reformat your previous report as one schema object. Allowed kinds: $($allowed -join ', ')."
@@ -656,7 +688,15 @@ function Invoke-BuildDispatch {
             $State.last_guard.violations += $State.integrity_error
             throw $State.integrity_error
         }
-        if ($failure) { throw $failure }
+        if ($failure) {
+            if (!$writable -and !$finished -and $failure.Exception.Message -match 'timed out|cancelled') {
+                # Stop and unchanged-tree verification both succeeded. Restore the original correlation.
+                foreach ($field in $prior.PSObject.Properties) { $State.($field.Name) = $field.Value }
+                $State.integrity_error = $null
+            }
+            throw $failure
+        }
+        if ($reply) { $State.successful_turns++ }
         if (!$State.last_guard.passed -and $reply.kind -in @("ready","done")) {
             return [pscustomobject]@{kind="blocked"; phase=$phase; body="Host guard: $($State.last_guard.violations -join ', '). $($reply.kind) $($reply.body)"}
         }
@@ -682,7 +722,10 @@ function Complete-BuildCommit {
     $cancel = Join-Path $cancelDir "$($a.request_id).cancel"
     if ($Prepare) {
         if (Test-Path -LiteralPath $cancel) { throw "Cancelled before commit" }
-        New-BuildPreparation $root $prep $a
+        New-BuildPreparation $root $prep $a -OnStart {
+            param($GitId)
+            Write-CoReviewJson $activeTurnFile @{message_id=$a.request_id; build=$true; phase="committing"; commit_pid=$GitId}
+        }
     }
     $sha = Get-BuildPreparedCommit $root $prep $a
     if ($State.commit_sha -and $State.commit_sha -cne $sha) { throw "Prepared SHA changed" }
@@ -719,7 +762,11 @@ function Publish-BuildAcceptance {
     $script:currentGuard = $State.last_guard
     if (!$State.integrity_error -and $State.phase -ne "done") {
         try { Complete-BuildCommit $State -Prepare:$Prepare }
-        catch { $State.integrity_error = "Build commit requires inspection: $($_.Exception.Message)" }
+        catch {
+            if ($_.Exception.Message -match "Could not stop process tree") { throw }
+            $State.failed_requests++
+            $State.integrity_error = "Build commit requires inspection: $($_.Exception.Message)"
+        }
         Save-State $State
     }
     if (!$State.integrity_error) {
@@ -736,7 +783,7 @@ function Publish-BuildAcceptance {
     if (@(Get-CoReviewPendingRequestIds $toCodex $toClaude) -contains $a.request_id) {
         $result = if (!$State.integrity_error) { @{kind="done"; commit_sha=$State.commit_sha} }
         $body = if ($result) { $intent.body } else { "" }
-        [void](Append-Reply $a.request_id $body $State.integrity_error $intent.reply_id $result)
+        [void](Append-Reply (New-TerminalReply $a.request_id $body $State.integrity_error $intent.reply_id $result))
     }
     Remove-Item -LiteralPath $activeTurnFile -Force -ErrorAction SilentlyContinue
 }
@@ -747,19 +794,48 @@ $lastActivityAt = [DateTimeOffset]::Now
 $retireAfterBatch = $false
 $stopForUnconfirmedTurn = $false
 
+$writer = Test-CoReviewWriter $workerMode
+$saved = Get-State
+$interrupted = if (Test-Path $activeTurnFile) {
+    $marker = Get-Content $activeTurnFile -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    if (!$marker.message_id) { throw "Invalid active marker" }
+    $marker
+}
+if ($writer -or $saved.pending_terminal -or $interrupted) {
+    $journal = Invoke-WithCoReviewMutex "Global\co-review-$PairId-send" {
+        Get-CoReviewRecovery $saved $toCodex $toClaude $interrupted -Writer:$writer
+    }
+    if ($journal.publish) { [void](Append-Reply $saved.pending_terminal) }
+    if ($journal.advance) {
+        # Outbox proves completion, but cannot reconstruct an older build's approvals.
+        $saved.last_processed = $journal.advance.value.id
+        $saved.inbox_offset = $journal.advance.end_offset
+        $saved.completed_turns += $journal.advanced
+        if ($workerMode -eq "build") { $saved.integrity_error = "Stale state requires inspection" }
+        $saved | Add-Member pending_terminal $journal.terminals[$saved.last_processed] -Force
+        Save-State $saved
+    }
+}
 if ($workerMode -eq "build") {
-    $saved = Get-State
+    if ($saved.phase -eq "ended" -or $saved.pending_inspection) { throw "Build ended or inspection audit pending" }
     if ($saved.commit_intent) {
+        if ($interrupted.commit_pid) {
+            $gitId = [int]$interrupted.commit_pid
+            if (Get-CimInstance Win32_Process -Filter "ProcessId=$gitId OR ParentProcessId=$gitId" -ErrorAction Stop) { throw "Host commit termination unconfirmed" }
+        }
         Publish-BuildAcceptance $saved
         Close-CoReviewListenerResources
         exit 0
+    }
+    if ($saved.writable_request -and !$interrupted -and $saved.writable_request.id -ne $saved.last_processed) {
+        if ($journal.next -ne $saved.writable_request.id) { throw "Unknown writable request" }
+        Write-CoReviewJson $activeTurnFile @{message_id=$journal.next; phase="pre-dispatch"}
     }
     if ($saved.acceptance) {
         # No durable final handoff. Never repeat an interrupted finalization.
         $saved.integrity_error = "Interrupted finalization requires inspection"
         if (!(Test-Path $activeTurnFile)) { Write-CoReviewJson $activeTurnFile @{message_id=$saved.acceptance.request_id} }
-        $saved.acceptance = $null
-        Save-State $saved
+        if ($journal.next -ne $saved.acceptance.request_id) { throw "Unknown finalization request" }
     }
 }
 
@@ -768,58 +844,66 @@ if ($workerMode -eq "build") {
 # stale active-turn marker into a correlated interruption error instead.
 if (Test-Path -LiteralPath $activeTurnFile -PathType Leaf) {
     $preserveInterruptedMarker = $false
+    $brokerStopped = $false
     try {
         $interrupted = Get-Content -LiteralPath $activeTurnFile -Raw | ConvertFrom-Json
         $interruptedId = [string]$interrupted.message_id
-        if ([string]$interrupted.backend -eq "app-server" -and [string]$interrupted.connection_mode -eq "shared" -and [string]::IsNullOrWhiteSpace([string]$interrupted.turn_id) -and [string]$interrupted.phase -ne "shared-broker-stopped") {
-            $brokerStopped = $false
+        if ($interruptedId -eq $saved.last_processed) { Write-Log "Recovered published $interruptedId" }
+        elseif ($interruptedId -ne $journal.next) { throw "Unexpected active id" }
+        elseif ([string]$interrupted.backend -eq "app-server" -and [string]$interrupted.connection_mode -eq "shared" -and [string]::IsNullOrWhiteSpace([string]$interrupted.turn_id) -and [string]$interrupted.phase -notin "shared-broker-stopped","stopped") {
             try { $brokerStopped = Stop-CoReviewAppServerBrokerSafely -CodexBin ([string]$interrupted.codex_bin) } catch {}
             if (-not $brokerStopped) {
                 $preserveInterruptedMarker = $true
                 throw "Could not prove termination of the ID-less shared Codex turn"
             }
         }
-        if ($interruptedId -match '^msg-\d+$') {
-            $alreadyReplied = $false
-            if (Test-Path -LiteralPath $toClaude) {
-                foreach ($line in @(Get-Content -LiteralPath $toClaude -Encoding UTF8 -ErrorAction SilentlyContinue)) {
-                    try { $replyObj = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
-                    if ([string]$replyObj.in_reply_to -eq $interruptedId -and [string]$replyObj.type -in @("response", "error")) { $alreadyReplied = $true; break }
+        if ($interruptedId -eq $journal.next) {
+            if ($writer -and $interrupted.phase -notin "stopped","shared-broker-stopped","pre-dispatch" -and !$brokerStopped) {
+                $serverId = [int]$interrupted.process_pid
+                if (!$serverId -and !$saved.acceptance) { throw "Cannot establish termination" }
+                if ($serverId -and (Get-CimInstance Win32_Process -Filter "ProcessId=$serverId OR ParentProcessId=$serverId" -ErrorAction Stop)) {
+                    throw "Interrupted process or descendant may still be running"
                 }
             }
-            $recoveryState = Get-State
-            if ([string]$recoveryState.last_processed -ne $interruptedId) {
-                $recoveryState.last_processed = $interruptedId
-                $recoveryTail = Read-CoReviewJsonlTail -Path $toCodex -Offset ([long]$recoveryState.inbox_offset)
-                $interruptedRecord = @($recoveryTail.records | Where-Object { $null -ne $_.value -and [string]$_.value.id -eq $interruptedId } | Select-Object -First 1)
-                if ($interruptedRecord.Count -gt 0) {
-                    $recoveryState | Add-Member -NotePropertyName inbox_offset -NotePropertyValue ([long]$interruptedRecord[0].end_offset) -Force
+            $recoveryState = $saved
+            $recoveryState.last_processed = $interruptedId
+            $recoveryState.inbox_offset = $journal.next_offset
+            $completed = if ($null -ne $recoveryState.PSObject.Properties['completed_turns']) { [int]$recoveryState.completed_turns } else { 0 }
+            if ($workerMode -eq "build") {
+                if ($interrupted.charge_to) {
+                    $charge = [int]$interrupted.charge_to
+                    if ($charge -lt $completed -or $charge -gt $completed + 1) { throw "Inconsistent recovery charge" }
+                    $recoveryState.completed_turns = $charge
                 }
-                $completed = if ($null -ne $recoveryState.PSObject.Properties['completed_turns']) { [int]$recoveryState.completed_turns } else { 0 }
-                if ($workerMode -eq "build") { $recoveryState.integrity_error = "Interrupted build requires inspection" }
-                else { $recoveryState | Add-Member -NotePropertyName completed_turns -NotePropertyValue ($completed + 1) -Force }
-                # Persist the no-replay boundary before publishing a terminal
-                # reply. A crash after the reply can then never re-execute the
-                # interrupted request on the next restart.
-                Save-State $recoveryState
+                try { Update-BuildGuard $recoveryState } catch {}
+                $recoveryState.failed_requests++
+                $recoveryState.acceptance = $null
+                $recoveryState.integrity_error = "Interrupted build requires inspection"
             }
-            if (-not $alreadyReplied) {
-                [void](Append-Reply -InReplyTo $interruptedId -Content "" -ErrMsg "Codex turn was interrupted when the listener stopped; it was not replayed automatically.")
-            }
+            else { $recoveryState | Add-Member -NotePropertyName completed_turns -NotePropertyValue ($completed + 1) -Force }
+            # Persist the no-replay boundary before publishing a terminal
+            # reply. A crash after the reply can then never re-execute the
+            # interrupted request on the next restart.
+            $record = New-TerminalReply $interruptedId "" "Codex turn was interrupted when the listener stopped; it was not replayed automatically."
+            $recoveryState | Add-Member pending_terminal $record -Force
+            Save-State $recoveryState
+            [void](Append-Reply $record)
             Write-Log "Recovered interrupted $interruptedId without replaying it"
         }
     } catch {
+        $preserveInterruptedMarker = $true
         Write-Log "Could not recover stale active turn: $($_.Exception.Message)"
     } finally {
-        if (-not $preserveInterruptedMarker) { Remove-Item -LiteralPath $activeTurnFile -Force -ErrorAction SilentlyContinue }
+        if (-not $preserveInterruptedMarker) { Remove-Item -LiteralPath $activeTurnFile -Force -ErrorAction Stop }
     }
     if ($preserveInterruptedMarker) {
-        Write-Host "[co-review] FATAL: an ID-less shared turn may still be executing; preserving recovery state and exiting." -ForegroundColor Red
+        Write-Host "[co-review] FATAL: turn recovery is unconfirmed; preserving recovery state and exiting." -ForegroundColor Red
         Close-CoReviewListenerResources
         exit 3
     }
 }
 
+$lastActivityAt = [DateTimeOffset]::Now
 while ($true) {
     if (Test-Path $shutdownFile) {
         Write-Host ""
@@ -832,6 +916,8 @@ while ($true) {
     $state = Get-State
     $newMsgs = @(Read-NewIncoming -LastId $state.last_processed -Offset ([long]$state.inbox_offset))
 
+    if (!$newMsgs.Count -and $meta.max_turns -and $state.completed_turns -ge $meta.max_turns -and
+        ($state.phase -ne "awaiting_review" -or $state.completed_turns -ge (Get-CoReviewTurnLimit $meta accept))) { break }
     if ($newMsgs.Count -eq 0 -and [int]$meta.idle_timeout_sec -gt 0) {
         $idleSeconds = ([DateTimeOffset]::Now - $lastActivityAt).TotalSeconds
         if ($idleSeconds -ge [int]$meta.idle_timeout_sec) {
@@ -873,7 +959,7 @@ while ($true) {
         $script:currentGuard = $null
         $cancelMarker = Join-Path $cancelDir ([string]$msg.id + ".cancel")
         $completedTurns = if ($null -ne $state.PSObject.Properties['completed_turns']) { [int]$state.completed_turns } else { 0 }
-        $maxTurns = [int]$meta.max_turns
+        $maxTurns = Get-CoReviewTurnLimit $meta $msg.type
         if (Test-Path -LiteralPath $cancelMarker -PathType Leaf) {
             $terminalError = "Codex turn was cancelled before execution."
             Write-Log "Cancelled queued $($msg.id) before execution"
@@ -910,6 +996,7 @@ while ($true) {
                     Write-Host "    [co-review] Reasoning override for $($msg.id): $effectiveReasoning (pair default: $CodexReasoning)" -ForegroundColor DarkCyan
                     Write-Log "Reasoning override on $($msg.id): $effectiveReasoning"
                 }
+                if ($requestedTransport -eq "auto" -and $state.codex_session_id) { $activeTransport = "legacy" }
                 $envelope = New-CodexTaskEnvelope -Meta $meta -Task ([string]$msg.content)
                 if ($activeTransport -eq "app-server") {
                     if (-not (Test-CoReviewAppServerClientAlive -Client $script:appServerClient)) {
@@ -918,7 +1005,7 @@ while ($true) {
                             $script:appServerLoadedThreadId = ""
                             Write-Log "Connected to Codex app-server ($($script:appServerClient.connection_mode))"
                         } catch {
-                            if ($requestedTransport -eq "auto") {
+                            if ($requestedTransport -eq "auto" -and !$state.codex_thread_id) {
                                 Write-Log "App-server unavailable; falling back to legacy transport: $($_.Exception.Message)"
                                 $activeTransport = "legacy"
                             } else { throw }
@@ -939,6 +1026,7 @@ while ($true) {
                     }
                     $result = Invoke-CoReviewAppServerTurn -Client $script:appServerClient -PairId $PairId -ThreadId $threadId -Prompt $envelope -MessageId ([string]$msg.id) -WorkingDirectory $workDir -OutboxPath $toClaude -ActiveTurnFile $activeTurnFile -Model $effectiveModel -Reasoning $effectiveReasoning -TimeoutSec $effectiveTimeout -MaxProgressUpdates ([int]$meta.max_progress_updates) -ProgressMinIntervalSec ([int]$meta.progress_min_interval_sec)
                 } else {
+                    if ($state.codex_thread_id) { throw "Cannot switch an established app-server thread to legacy" }
                     $sid = $state.codex_session_id
                     $result = Invoke-Codex -Prompt $envelope -SessionId $sid -Cwd $workDir -Model $effectiveModel -Reasoning $effectiveReasoning -Sandbox $workerSandbox -TimeoutSec $effectiveTimeout -Profile $workerProfile -AddDir $workerAddDirs -Search $workerSearch -ConfigOverrides $workerConfigOverrides -MessageId ([string]$msg.id) -ActiveTurnFile $activeTurnFile -ProgressStateFile $progressStateFile -MaxProgressUpdates ([int]$meta.max_progress_updates) -ProgressMinIntervalSec ([int]$meta.progress_min_interval_sec)
                 }
@@ -965,7 +1053,19 @@ while ($true) {
                 $errText = $_.Exception.Message
                 Write-Host "    EXCEPTION: $errText" -ForegroundColor Red
                 Write-Log "EXCEPTION on $($msg.id): $errText"
-                if ($errText -match '^UNCONFIRMED_SHARED_TURN:') {
+                $marker = if (Test-Path $activeTurnFile) { Get-Content $activeTurnFile -Raw -Encoding UTF8 | ConvertFrom-Json }
+                if ($writer -and $marker.connection_mode -eq "direct" -and $marker.phase -ne "stopped") {
+                    try {
+                        $process = $script:appServerClient.process
+                        if ($process -and !$process.HasExited) { Stop-CoReviewProcessTree -ProcessId $process.Id }
+                        $serverId = [int]$marker.process_pid
+                        if (!$serverId -or (Get-CimInstance Win32_Process -Filter "ProcessId=$serverId OR ParentProcessId=$serverId" -ErrorAction Stop)) {
+                            $stopForUnconfirmedTurn = $true
+                        }
+                    } catch { $stopForUnconfirmedTurn = $true }
+                }
+                if ($errText -match '^UNCONFIRMED_SHARED_TURN:' -or ((Test-CoReviewWriter $workerMode) -and
+                    $marker.connection_mode -eq "shared" -and $marker.phase -notin "stopped","shared-broker-stopped")) {
                     $stopForUnconfirmedTurn = $true
                 } else {
                     $terminalError = $errText
@@ -974,7 +1074,7 @@ while ($true) {
         }
 
         if ($stopForUnconfirmedTurn) {
-            Write-Log "Preserving active marker and pending request because shared-turn termination is unconfirmed"
+            Write-Log "Preserving active marker and pending request because turn termination is unconfirmed"
             break
         }
 
@@ -986,12 +1086,16 @@ while ($true) {
             if ($buildResult.kind -eq "done") {
                 $state.last_processed = $msg.id
                 $state.inbox_offset = [long]$msg._queue_end_offset
+                $state | Add-Member pending_terminal $null -Force
                 $state.commit_intent = @{key=[guid]::NewGuid().ToString("N"); reply_id=$replyId; body=$buildResult.body}
                 Save-State $state
                 Publish-BuildAcceptance $state -Prepare
                 $retireAfterBatch = $true
                 break
             }
+            if ($terminalError -match 'cancelled') { $state.cancelled_requests++ }
+            elseif ($terminalError -and $state.completed_turns -eq $completedTurns) { $state.rejected_requests++ }
+            elseif ($terminalError) { $state.failed_requests++ }
             if ($state.acceptance -and $terminalError) {
                 $state.acceptance = $null
                 $state.integrity_error = "Finalization failed. $terminalError"
@@ -1011,22 +1115,25 @@ while ($true) {
         if ($capturedThreadId) {
             $state | Add-Member -NotePropertyName codex_thread_id -NotePropertyValue $capturedThreadId -Force
         }
+        $record = New-TerminalReply $msg.id $terminalContent $terminalError $replyId $buildResult
+        $state | Add-Member pending_terminal $record -Force
         Save-State $state
-        $rid = Append-Reply -InReplyTo $msg.id -Content $terminalContent -ErrMsg $terminalError -ReplyId $replyId -BuildResult $buildResult
+        $rid = Append-Reply $record
         if ($DryRun) { Write-Host "<<< Replied (dry run) as $rid" -ForegroundColor Magenta }
         elseif ([string]::IsNullOrWhiteSpace($terminalError)) {
             Write-Host "<<< Replied as $rid ($($terminalContent.Length) chars)" -ForegroundColor Magenta
             Write-Log "Replied $rid for $($msg.id)"
         }
-        Remove-Item -LiteralPath $activeTurnFile -Force -ErrorAction SilentlyContinue
+        if (Test-Path $activeTurnFile) { Remove-Item -LiteralPath $activeTurnFile -Force -ErrorAction Stop }
         Remove-Item -LiteralPath $cancelMarker -Force -ErrorAction SilentlyContinue
-        if ($maxTurns -gt 0 -and [int]$state.completed_turns -ge $maxTurns) {
+        $lastActivityAt = [DateTimeOffset]::Now
+        if ($maxTurns -gt 0 -and [int]$state.completed_turns -ge $maxTurns -and $state.phase -ne "awaiting_review") {
             $retireAfterBatch = $true
         }
     }
 
     if ($stopForUnconfirmedTurn) {
-        Write-Host "[co-review] Shared-turn termination is unconfirmed. Preserving state and exiting." -ForegroundColor Red
+        Write-Host "[co-review] Turn termination is unconfirmed. Preserving state and exiting." -ForegroundColor Red
         break
     }
 

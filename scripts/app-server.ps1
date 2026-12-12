@@ -468,7 +468,7 @@ function Invoke-CoReviewAppServerTurn {
         [int]$TimeoutSec = 1800,
         [int]$MaxProgressUpdates = 0,
         [int]$ProgressMinIntervalSec = 30,
-        $BuildPolicy, $OutputSchema, [switch]$Repair, [scriptblock]$OnDispatched
+        $BuildPolicy, $OutputSchema, [int]$ChargeTo, [switch]$Repair, [scriptblock]$OnDispatched
     )
     $params = [ordered]@{
         threadId = $ThreadId
@@ -494,13 +494,18 @@ function Invoke-CoReviewAppServerTurn {
         thread_id=$ThreadId; turn_id=""; phase="starting"; codex_bin=$Client.codex_bin
         started_at=(Get-Date).ToString("o"); timeout_sec=$TimeoutSec
     }
+    if ($connectionPid) { $active.process_started = $Client.process.StartTime.ToUniversalTime().ToString("o") }
+    $active.deadline = [DateTimeOffset]::UtcNow.AddSeconds($TimeoutSec).ToString("o")
     $buildCancelPath = ""
     if ($BuildPolicy) {
         $active.build = $true
+        $active.charge_to = $ChargeTo
+        $active.sandbox = $BuildPolicy.type
+        $active.repair = [bool]$Repair
         $buildCancelPath = Join-Path (Split-Path $ActiveTurnFile) "cancelled\$MessageId.cancel"
     }
     # Establish the no-replay marker before turn/start can begin executing.
-    [System.IO.File]::WriteAllText($ActiveTurnFile, ($active | ConvertTo-Json -Depth 8), [System.Text.UTF8Encoding]::new($false))
+    Write-CoReviewJson $ActiveTurnFile $active
     Write-CoReviewAppServerMessage -Client $Client -Message ([ordered]@{ id=$requestId; method="turn/start"; params=$params })
     if ($OnDispatched) { & $OnDispatched }
 
@@ -519,17 +524,17 @@ function Invoke-CoReviewAppServerTurn {
             if ($_.Exception.Message -match 'timed out') {
                 if ([string]$Client.connection_mode -eq "shared" -and [string]::IsNullOrWhiteSpace($turnId)) {
                     $active.phase = "stopping-shared-broker"
-                    [System.IO.File]::WriteAllText($ActiveTurnFile, ($active | ConvertTo-Json -Depth 8), [System.Text.UTF8Encoding]::new($false))
+                    Write-CoReviewJson $ActiveTurnFile $active
                     Stop-CoReviewAppServerClient -Client $Client
                     $brokerStopped = $false
                     try { $brokerStopped = Stop-CoReviewAppServerBrokerSafely -CodexBin ([string]$Client.codex_bin) } catch {}
                     if (-not $brokerStopped) {
                         $active.phase = "cancellation-unconfirmed"
-                        [System.IO.File]::WriteAllText($ActiveTurnFile, ($active | ConvertTo-Json -Depth 8), [System.Text.UTF8Encoding]::new($false))
+                        Write-CoReviewJson $ActiveTurnFile $active
                         throw "UNCONFIRMED_SHARED_TURN: timed out before Codex returned a turn id, and the dedicated shared broker could not be safely terminated"
                     }
                     $active.phase = "shared-broker-stopped"
-                    [System.IO.File]::WriteAllText($ActiveTurnFile, ($active | ConvertTo-Json -Depth 8), [System.Text.UTF8Encoding]::new($false))
+                    Write-CoReviewJson $ActiveTurnFile $active
                 } elseif (-not [string]::IsNullOrWhiteSpace($turnId) -and (Test-CoReviewAppServerClientAlive -Client $Client)) {
                     $Client.next_request_id = [long]$Client.next_request_id + 1
                     Write-CoReviewAppServerMessage -Client $Client -Message ([ordered]@{ id=[long]$Client.next_request_id; method="turn/interrupt"; params=[ordered]@{threadId=$ThreadId;turnId=$turnId} })
@@ -545,7 +550,7 @@ function Invoke-CoReviewAppServerTurn {
             if ([string]::IsNullOrWhiteSpace($turnId)) { throw "Codex app-server did not return a turn id" }
             $active.turn_id = $turnId
             $active.phase = "running"
-            [System.IO.File]::WriteAllText($ActiveTurnFile, ($active | ConvertTo-Json -Depth 8), [System.Text.UTF8Encoding]::new($false))
+            Write-CoReviewJson $ActiveTurnFile $active
             continue
         }
         if ($null -ne $message.id -and -not [string]::IsNullOrWhiteSpace([string]$message.method)) {
@@ -582,6 +587,8 @@ function Invoke-CoReviewAppServerTurn {
                 } elseif ($BuildPolicy -or -not [string]::IsNullOrWhiteSpace($text)) { $lastAgentMessage = $text }
             }
         } elseif ($method -eq "turn/completed" -and [string]$message.params.threadId -eq $ThreadId -and [string]$message.params.turn.id -eq $turnId) {
+            $active.phase = "stopped"
+            Write-CoReviewJson $ActiveTurnFile $active
             $status = [string]$message.params.turn.status
             if ($status -ne "completed") {
                 $detail = [string]$message.params.turn.error.message

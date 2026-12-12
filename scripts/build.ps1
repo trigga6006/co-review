@@ -64,7 +64,7 @@ function Read-BuildRules {
 function Get-BuildPhase {
     param($Meta, $State, $Message)
     $action = $Message.type
-    if ($State.phase -eq "done" -or $State.commit_intent -or $State.acceptance) { throw "Build is terminal or acceptance is pending" }
+    if ($State.phase -in "done","ended" -or $State.pending_inspection -or $State.commit_intent -or $State.acceptance) { throw "Build is terminal or acceptance is pending" }
     if ($action -cne "accept" -and ($Message.candidate_tree -or $Message.commit_message)) { throw "Unexpected acceptance fields" }
     if (!$State.phase -or $State.integrity_error -or $State.writable_request) {
         throw "Build requires inspection. $($State.integrity_error) Pending writable request: $($State.writable_request.id)"
@@ -94,6 +94,7 @@ function Get-BuildPhase {
         return "planning"
     } elseif ($State.phase -eq "awaiting_review" -and $State.last_ready.id -ceq $Message.in_reply_to -and $State.approved_plan) {
         if ($action -ceq "fix") { return "implementing" }
+        if ($action -ceq "adjust") { return "planning" }
         if ($action -ceq "accept") {
             if ($Message.candidate_tree -isnot [string] -or $Message.candidate_tree -cnotmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$' -or
                 !$State.last_guard.passed -or $State.last_guard.candidate_tree -cne $Message.candidate_tree -or
@@ -164,7 +165,7 @@ function Complete-BuildReply {
 function New-BuildEnvelope {
     param($Meta, $State, $Message, $Phase, $Rules, $Turn, $TimeoutSec)
     $ruleText = @($Rules | ForEach-Object { "$($_.path) SHA-256 $($_.sha256)`n$($_.text)" }) -join "`n"
-    $limit = if ($Meta.max_turns) { $Meta.max_turns } else { "unlimited" }
+    $limit = if ($Meta.max_turns) { Get-CoReviewTurnLimit $Meta $Message.type } else { "unlimited" }
     $lines = if ($Meta.max_changed_lines) { $Meta.max_changed_lines } else { "disabled" }
     $paths = if ($Meta.forbid_paths.Count) { $Meta.forbid_paths -join ", " } else { "none" }
     $boundary = "The host guards Git-visible changes. Ignored files are outside the check, including read-only checks. Never edit them. Binary changes allowed: $($Meta.allow_binary). Host commit hooks run in a detached checkout."

@@ -19,6 +19,8 @@ $pairDir = Get-PairDir -PairId $PairId -MustExist
 
 $toClaude = Join-Path $pairDir "to-claude.jsonl"
 
+$implicitWait = !$PSBoundParameters.ContainsKey("TimeoutSec")
+if ($implicitWait) { $TimeoutSec = Get-CoReviewWaitSeconds $pairDir $InReplyTo }
 $deadline = (Get-Date).AddSeconds($TimeoutSec)
 $signal = Open-CoReviewSignal -PairId $PairId -Channel "outbox"
 [long]$offset = 0
@@ -54,6 +56,10 @@ try {
         }
         if (-not $Wait) { return }
         if ((Get-Date) -ge $deadline) {
+            if ($implicitWait) {
+                $extra = Get-CoReviewWaitSeconds $pairDir $InReplyTo -Extension
+                if ($extra -gt 0) { $deadline = (Get-Date).AddSeconds($extra); continue }
+            }
             Write-Error "Timeout after ${TimeoutSec}s waiting for new message from Codex"
             exit 2
         }

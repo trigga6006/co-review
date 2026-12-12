@@ -129,6 +129,8 @@ public static class $typeName {
                         }
                         if (File.Exists(script+".edit")) {
                             string edit = File.ReadAllText(script+".edit");
+                            if (edit == "wait") Thread.Sleep(30000);
+                            if (edit == "cut") { File.AppendAllText("tracked.txt","changed"); Thread.Sleep(30000); }
                             if (edit == "hang" || edit == "exit") {
                                 var server = System.Diagnostics.Process.GetCurrentProcess();
                                 var child = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(server.MainModule.FileName, "test-child") {
@@ -184,6 +186,10 @@ public static class $typeName {
         }
         int resume = Array.IndexOf(args,"resume");
         string sid = resume >= 0 ? args[resume+1] : "fake-thread";
+        if (Environment.GetEnvironmentVariable("CO_REVIEW_TEST_MISMATCH") == "1") {
+            if (resume >= 0) sid = "different-thread";
+            for (int i=0; i<100; i++) Console.WriteLine("{}");
+        }
         Console.WriteLine("{\"type\":\"thread.started\",\"thread_id\":\"" + JsonEscape(sid) + "\"}");
         return $ExitCode;
     }
@@ -966,7 +972,7 @@ function Test-SkillCommandContracts {
     Assert-True ($prGate -match 'reactions\?per_page=100' -and $prGate -match 'codexCleanPass') "PR gate should accept Codex's authenticated thumbs-up as a current-head clean pass"
     Assert-True ($prGate -match 'latestPr' -and $prGate -match 'latestPr\.headRefOid -ne \$headSha') "PR gate should revalidate the head immediately before readiness"
     $appServer = Get-Content -LiteralPath (Join-Path $Scripts "app-server.ps1") -Raw
-    $preStartMarker = $appServer.IndexOf('[System.IO.File]::WriteAllText($ActiveTurnFile')
+    $preStartMarker = $appServer.IndexOf('Write-CoReviewJson $ActiveTurnFile $active')
     $turnStart = $appServer.IndexOf('method="turn/start"')
     Assert-True ($preStartMarker -ge 0 -and $preStartMarker -lt $turnStart) "app-server should persist the active marker before sending turn/start"
     Assert-True ($appServer -match 'Stop-CoReviewAppServerBrokerSafely' -and $appServer -match 'UNCONFIRMED_SHARED_TURN' -and $appServer -match 'stopping-shared-broker') "ID-less shared timeouts should terminate the validated broker or preserve an unconfirmed marker"
@@ -1679,6 +1685,8 @@ function Test-BuildProtocol {
         $stop = Invoke-BuildTestAction go $plan blocked
         Assert-BuildFailure { & "$Scripts\send.ps1" -PairId $id -Type go -Message go -InReplyTo $stop.id } "invalid"
         $ready = Invoke-BuildTestAction fix $stop ready
+        $counts = Get-BuildTestState
+        Assert-True ($counts.failed_requests -eq 2 -and $counts.rejected_requests -eq 1 -and $counts.successful_turns -eq 4) "separate request outcomes"
         Assert-True ((Get-BuildTestState).completed_turns -eq 6) "charge premature replies and exclude host rejections"
     }
     Invoke-BuildFixture {
@@ -2097,6 +2105,216 @@ function Test-BuildAcceptance {
 }
 
 $TestGroups = [ordered]@{
+    LegacyIdentity = {
+        . "$Scripts\common.ps1"
+        $fake = New-FakeCodex -Directory "$suiteRoot\late"
+        $old = $env:CO_REVIEW_TEST_MISMATCH
+        $env:CO_REVIEW_TEST_MISMATCH = "1"
+        $pair = & "$Scripts\new-pair.ps1" -NoSpawn -Transport legacy -Task late -CodexBin $fake -CodexModel configured-default -CodexReasoning auto | Select-Object -Last 1 | ConvertFrom-Json
+        try {
+            Assert-True ((Get-CoReviewWaitSeconds $pair.pair_dir) -eq 600) "ordinary wait unchanged"
+            $ask = @{WorkerId=$pair.pair_id; RawJson=$true; TimeoutSec=20; AllowErrorReply=$true}
+            $first = & "$Scripts\ask-worker.ps1" @ask -Message first | ConvertFrom-Json
+            $second = & "$Scripts\ask-worker.ps1" @ask -Message second | ConvertFrom-Json
+            $s = Get-Content "$($pair.pair_dir)\state.json" -Raw | ConvertFrom-Json
+            Assert-True ($first.type -eq "response" -and $s.codex_session_id -eq "fake-thread" -and $second.error -match "identity mismatch") "drain late id and refuse legacy resume drift"
+        } finally {
+            $env:CO_REVIEW_TEST_MISMATCH = $old
+            & "$Scripts\end-pair.ps1" -PairId $pair.pair_id -Delete
+        }
+    }
+    BuildJournal = {
+        $buildFake = New-FakeCodex -Directory "$suiteRoot\journal" -SupportsAppServer
+        Invoke-BuildFixture {
+            $p = $pair.pair_dir
+            $inbox = "$p\to-codex.jsonl"
+            $outbox = "$p\to-claude.jsonl"
+            $marker = "$p\active-turn.json"
+            $statePath = "$p\state.json"
+            $initial = Get-BuildTestState
+            foreach ($bad in $null,"{") {
+                if ($null -eq $bad) { Remove-Item -LiteralPath $statePath } else { [IO.File]::WriteAllText($statePath,$bad) }
+                Assert-BuildFailure { & "$Scripts\ensure-pair.ps1" -PairId $id -Json } "."
+            }
+            Write-CoReviewJson $statePath $initial
+            $meta.max_turns = 1
+            Write-CoReviewJson $metaPath $meta
+            Set-BuildScript @("plan")
+            $plan = Invoke-BuildTestAction task $null plan
+            & "$Scripts\end-worker.ps1" -WorkerId $id
+            $s = Get-BuildTestState
+            [IO.File]::WriteAllText($outbox,"")
+            Write-CoReviewJson $marker @{message_id=$s.last_processed;phase="stopped"}
+            & "$Scripts\ensure-pair.ps1" -PairId $id -Json | Out-Null
+            $recovered = & "$Scripts\recv-worker.ps1" -WorkerId $id -InReplyTo $s.last_processed -Wait -TimeoutSec 10 | ConvertFrom-Json
+            & "$Scripts\end-worker.ps1" -WorkerId $id
+            Assert-True ($recovered.id -eq $plan.id -and $recovered.content -ceq $plan.content -and !(Test-Path $marker)) "recover saved reply at budget cap"
+            $active = @{message_id=$s.last_processed;phase="stopped"}
+            Assert-True (!(Get-CoReviewRecovery $s $inbox $outbox $active -Writer).publish) "published terminal wins before marker removal"
+            Assert-BuildFailure { Get-CoReviewRecovery $s $inbox $outbox @{message_id="bad"} -Writer } "marker"
+            $s.inbox_offset--
+            Assert-BuildFailure { Get-CoReviewRecovery $s $inbox $outbox $null -Writer } "cursor"
+            $s.last_processed = "unknown"
+            $s.inbox_offset = 0
+            Assert-BuildFailure { Get-CoReviewRecovery $s $inbox $outbox $null -Writer } "cursor"
+            $s.last_processed = $s.pending_terminal = $null
+            $s.completed_turns = 0
+            Write-CoReviewJson "$p\state.json" $s
+            $meta.max_turns = 3
+            Write-CoReviewJson $metaPath $meta
+            & "$Scripts\ensure-pair.ps1" -PairId $id -Json | Out-Null
+            & "$Scripts\end-worker.ps1" -WorkerId $id
+            Assert-True ((Get-BuildTestState).integrity_error -and @(Get-BuildTestRequests).Count -eq 1 -and @(Get-Content $outbox).Count -eq 1) "terminal with stale cursor prevents replay"
+            $lease = Acquire-WriterLease $id $p $meta.worktree_path
+            Write-CoReviewJson $marker @{message_id="msg-0002";connection_mode="shared";phase="cancellation-unconfirmed"}
+            try {
+                Release-WriterLease $id $meta.worktree_path
+                Assert-True (Test-Path (Get-WriterLeasePath $meta.worktree_path)) "uncertain writer retains lease"
+                Assert-BuildFailure { & "$Scripts\purge-pair.ps1" -PairId $id -Force } "Recover"
+            } finally { Remove-Item -LiteralPath $marker }
+        }
+    }
+    BuildInterruption = {
+        $buildFake = New-FakeCodex -Directory "$suiteRoot\interrupt" -SupportsAppServer
+        foreach ($stage in "before","running","stopped") {
+            Invoke-BuildFixture {
+                $p = $pair.pair_dir
+                $s = Get-BuildTestState
+                $s.writable_request = @{id="msg-0001";action="go"}
+                $s.codex_thread_id = "fake-app-thread"
+                Write-CoReviewJson "$p\state.json" $s
+                [IO.File]::WriteAllText("$p\to-codex.jsonl",'{"id":"msg-0001","type":"go"}' + "`n")
+                if ($stage -ne "before") {
+                    Write-CoReviewJson "$p\active-turn.json" @{message_id="msg-0001";phase=$stage;process_pid=999999;charge_to=1}
+                }
+                & "$Scripts\ensure-pair.ps1" -PairId $id -Json | Out-Null
+                $reply = & "$Scripts\recv-worker.ps1" -WorkerId $id -Wait -TimeoutSec 12 | ConvertFrom-Json
+                $s = Get-BuildTestState
+                Assert-True ($reply.error -match "interrupted" -and $reply.guard.passed -and $s.integrity_error -and
+                    $s.completed_turns -eq [int]($stage -ne "before") -and !(Test-Path "$capture\rpc")) "recover $stage without dispatch"
+            }
+        }
+    }
+    BuildRetirement = {
+        $buildFake = New-FakeCodex -Directory "$suiteRoot\slow" -SleepMs 3000 -SupportsAppServer
+        Invoke-BuildFixture {
+            $p = $pair.pair_dir
+            $meta.idle_timeout_sec = 2
+            $meta.max_turns = 2
+            Write-CoReviewJson $metaPath $meta
+            Set-BuildScript @("plan","ready:new","bad","done")
+            $plan = Invoke-BuildTestAction task $null plan
+            Start-Sleep -Milliseconds 400
+            Assert-True (Test-Path "$p\listener.pid") "idle starts after the slow turn"
+            $deadline = (Get-Date).AddSeconds(10)
+            while ((Test-Path "$p\listener.pid") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
+            Assert-True (!(Test-Path "$p\listener.pid") -and !(Test-Path (Get-WriterLeasePath $meta.worktree_path))) "idle releases stopped lease"
+            $ready = Invoke-BuildTestAction go $plan ready
+            Assert-True ((Test-Path (Get-WriterLeasePath $meta.worktree_path)) -and (Get-BuildTestRequests "thread/resume").threadId -eq "fake-app-thread") "restart restores lease and thread"
+            $done = Invoke-TestAccept $ready
+            Assert-True ($done.commit_sha -and (Get-BuildTestState).completed_turns -eq 4 -and (Get-BuildTestState).successful_turns -eq 3) "finalization repair charged outside normal budget"
+        }
+    }
+    BuildWait = {
+        $buildFake = New-FakeCodex -Directory "$suiteRoot\wait" -SupportsAppServer
+        Invoke-BuildFixture {
+            $p = $pair.pair_dir
+            Set-BuildScript @("plan:wait","question","plan","ready:tracked","plan")
+            Assert-True ((Get-CoReviewWaitSeconds $p) -eq 1120) "900 second turn plus setup and grace"
+            Assert-BuildFailure { & "$Scripts\ask-worker.ps1" -WorkerId $id -Type task -TimeoutSec 1 -LeaveRunning -TurnTimeoutSec 45 } "left running"
+            Assert-True ((Get-CoReviewWaitSeconds $p msg-0001) -eq 265) "correlated override"
+            Assert-BuildFailure { & "$Scripts\recv-worker.ps1" -WorkerId $id -Wait -UntilFinal -TimeoutSec 1 } "Timeout"
+            Assert-True (!(Test-Path "$p\cancelled\msg-0001.cancel")) "recv does not cancel"
+            $deadline = (Get-Date).AddSeconds(10)
+            while (!(Test-Path "$capture\0.state") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
+            Assert-True (Test-Path "$capture\0.state") "cancel after turn/start"
+            & "$Scripts\cancel-worker.ps1" -WorkerId $id -MessageId msg-0001 -Json | Out-Null
+            $cancel = & "$Scripts\recv-worker.ps1" -WorkerId $id -InReplyTo msg-0001 -Wait -UntilFinal -TimeoutSec 20 | ConvertFrom-Json
+            Assert-True ($cancel.error -match "cancel" -and (Get-BuildTestState).cancelled_requests -eq 1) "read-only cancellation"
+            $q = & "$Scripts\ask-worker.ps1" -WorkerId $id -Type task
+            $plan = Invoke-BuildTestAction answer $q plan
+            $ready = Invoke-BuildTestAction go $plan ready
+            foreach ($script in "list-pairs","list-workers") {
+                $rows = & "$Scripts\$script.ps1" -Json | ConvertFrom-Json
+                $b = ($rows | Where-Object pair_id -eq $id).build
+                Assert-True ($b.awaiting -eq "claude" -and $b.successful_turns -eq 3 -and $b.candidate_tree -ceq $ready.candidate_tree -and
+                    (& "$Scripts\$script.ps1" | Out-String) -match "awaiting_review") "build status $script"
+            }
+            $again = Invoke-BuildTestAction adjust $ready plan
+            Assert-True (!(Get-BuildTestState).last_ready) "adjust invalidates ready"
+        }
+        Invoke-BuildFixture {
+            $w = $meta.worktree_path
+            [IO.File]::WriteAllText("$w\.gitignore","# fixture")
+            [IO.File]::WriteAllText("$($meta.project_cwd)\.gitattributes","# fixture")
+            $guard = Measure-BuildCandidate $meta $pair.pair_dir
+            Assert-True ($guard.passed -and $guard.git_policy_paths.Count -eq 2) "report policy files without rejecting"
+            [IO.File]::WriteAllText("$repo\.git\hooks\pre-commit","#!/bin/sh`nsleep 30`n")
+            $a = @{base=$meta.base_commit;tree=$guard.candidate_tree;message="test"}
+            Assert-BuildFailure { New-BuildPreparation $w "$root\hook" $a -TimeoutSec 1 } "timed out"
+        }
+    }
+    BuildReadOnlyTimeout = {
+        $buildFake = New-FakeCodex -Directory (Join-Path $suiteRoot "read fake") -SupportsAppServer
+        Invoke-BuildFixture {
+            Set-BuildScript @("plan:wait","plan","ready:new","done:wait","done")
+            $ask = @{WorkerId=$id; TurnTimeoutSec=1; TimeoutSec=25; AllowErrorReply=$true}
+            $failed = & "$Scripts\ask-worker.ps1" @ask -Type task
+            Assert-True ($failed.error -match "timed out" -and $failed.guard.passed -and !(Get-BuildTestState).integrity_error) "planning timeout permits retry"
+            $plan = Invoke-BuildTestAction task $null plan
+            $ready = Invoke-BuildTestAction go $plan ready
+            $failed = & "$Scripts\ask-worker.ps1" @ask -Type accept -InReplyTo $ready.id -CandidateTree $ready.candidate_tree -CommitMessage test
+            Assert-True ($failed.error -match "timed out" -and (Get-BuildTestState).phase -eq "awaiting_review" -and
+                (Invoke-TestAccept $ready).state -eq "done") "unchanged finalization permits correlated retry"
+        }
+    }
+    BuildInspection = {
+        $buildFake = New-FakeCodex -Directory (Join-Path $suiteRoot "inspection fake") -SupportsAppServer
+        foreach ($limit in 2,1) {
+            Invoke-BuildFixture {
+                $meta.max_changed_lines = $limit
+                Write-CoReviewJson $metaPath $meta
+                Set-BuildScript @("plan","ready:cut","plan","ready:new")
+                $plan = Invoke-BuildTestAction task $null plan
+                $cut = & "$Scripts\ask-worker.ps1" -WorkerId $id -Type go -InReplyTo $plan.id -Message go -TurnTimeoutSec 1 -TimeoutSec 25 -AllowErrorReply
+                Assert-True ($cut.error -match "timed out" -and $cut.guard.changed_lines -eq 2 -and (Get-BuildTestState).integrity_error) "cut-off tracked change requires inspection"
+                & "$Scripts\end-worker.ps1" -WorkerId $id | Out-Null
+                $resolve = "$Scripts\resolve-build-inspection.ps1"
+                $options = @{WorkerId=$id; ExpectedHead=$meta.base_commit; CandidateTree=$cut.candidate_tree; Reason="Reviewed tracked edit"}
+                if ($limit -eq 2) {
+                    $options.ExpectedHead = $cut.candidate_tree
+                    Assert-BuildFailure { & $resolve @options -Action Replan } "HEAD changed"
+                    $options.ExpectedHead = $meta.base_commit
+                    $options.CandidateTree = $meta.base_commit
+                    Assert-BuildFailure { & $resolve @options -Action Replan } "candidate changed"
+                    $options.CandidateTree = $cut.candidate_tree
+                    & $resolve @options -Action Replan | Out-Null
+                    $again = Invoke-BuildTestAction adjust $cut plan
+                    $stop = Invoke-BuildTestAction go $again blocked
+                    Assert-True (!$stop.guard.passed -and $stop.guard.changed_lines -eq 3) "replan still gates ready"
+                } else {
+                    Assert-BuildFailure { & $resolve @options -Action Replan } "guard"
+                    & $resolve @options -Action End | Out-Null
+                    Assert-True ((Get-BuildTestState).phase -eq "ended" -and !(Test-Path (Get-WriterLeasePath $meta.worktree_path))) "end releases stopped lease"
+                }
+                $event = (Get-BuildTestState).inspections[-1]
+                Assert-True ($event.operator -and $event.reason -eq $options.Reason -and (Select-String -Quiet -LiteralPath "$($pair.pair_dir)\listener.log" -Pattern $event.id)) "inspection logged"
+            }
+        }
+    }
+    BuildBudget = {
+        $buildFake = New-FakeCodex -Directory (Join-Path $suiteRoot "budget fake") -SupportsAppServer
+        Invoke-BuildFixture {
+            $meta.max_turns = 2
+            Write-CoReviewJson $metaPath $meta
+            Set-BuildScript @("plan","ready:tracked","done")
+            $plan = Invoke-BuildTestAction task $null plan
+            $ready = Invoke-BuildTestAction go $plan ready
+            & "$Scripts\end-worker.ps1" -WorkerId $id | Out-Null
+            $done = Invoke-TestAccept $ready
+            Assert-True ($done.state -eq "done" -and $done.commit_sha -and (Get-BuildTestState).completed_turns -eq 3) "two-turn candidate can finalize after retirement"
+        }
+    }
     BuildRecovery = {
         $buildFake = New-FakeCodex -Directory (Join-Path $suiteRoot "recovery fake") -SupportsAppServer
         Test-BuildCommitRecovery

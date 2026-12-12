@@ -17,4 +17,5 @@ if ($PSCmdlet.ParameterSetName -eq "Accept") {
         if ($PSBoundParameters.ContainsKey($key)) { $params[$key] = $PSBoundParameters[$key] }
     }
 } elseif ($PSCmdlet.ParameterSetName -eq "File") { $params.MessageFile = $MessageFile } else { $params.Message = $Message }
+if (!$PSBoundParameters.ContainsKey("TimeoutSec")) { $params.Remove("TimeoutSec") }
 & (Join-Path $PSScriptRoot "ask.ps1") @params

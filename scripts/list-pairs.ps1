@@ -33,6 +33,7 @@ foreach ($dir in @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction Sile
         }
         $pendingIds = @($requests | ForEach-Object { [string]$_.id })
     }
+    if ($meta.mode -eq "build") { $pendingIds = @(Get-CoReviewPendingRequestIds $requestPath "$($dir.FullName)\to-claude.jsonl") }
     $status = if (-not $alive) { "dead" } elseif (Test-Path -LiteralPath (Join-Path $dir.FullName "shutdown")) { "shutdown-pending" } elseif ($null -ne $activeTurn) { "busy" } else { "idle" }
     $activeElapsedSec = 0
     if ($null -ne $activeTurn) {
@@ -67,7 +68,24 @@ foreach ($dir in @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction Sile
         progress_count=if($progress){[int]$progress.count}else{0}; last_progress_at=if($progress){[string]$progress.last_progress_at}else{""}; last_progress=if($progress){[string]$progress.last_progress}else{""}
         max_progress_updates=[int]$meta.max_progress_updates
     }
+    if ($meta.mode -eq "build") {
+        $results[-1] | Add-Member build ([pscustomobject]@{
+            pair_id=$dir.Name; phase=$state.phase; connection_mode=$meta.connection_mode
+            awaiting=if ($state.phase -eq "ended") { "none" } elseif (!$state -or $state.pending_inspection -or $state.integrity_error -or
+                ($state.writable_request -and !$pendingIds.Count) -or (!$alive -and (Test-Path $activeTurnPath))) { "inspection" }
+                elseif ($pendingIds.Count) { "builder" } elseif ($state.phase -in "done","ended") { "none" } else { "claude" }
+            turns_left=if ($meta.max_turns) { [Math]::Max(0,$meta.max_turns - $state.completed_turns) } else { "unlimited" }
+            finalization_left=if ($meta.max_turns) { [Math]::Max(0,[Math]::Min(2,$meta.max_turns + 2 - $state.completed_turns)) } else { "unlimited" }
+            successful_turns=[int]$state.successful_turns; failed_requests=[int]$state.failed_requests
+            cancelled_requests=[int]$state.cancelled_requests; rejected_requests=[int]$state.rejected_requests
+            deadline=$activeTurn.deadline; active_sandbox=$activeTurn.sandbox; repair=$activeTurn.repair
+            last_guard=$state.last_guard; candidate_tree=$state.last_guard.candidate_tree; commit_sha=$state.commit_sha
+            last_reply_id=$state.last_build_reply_id; integrity_error=$state.integrity_error
+            inspection=$state.inspections | Select-Object -Last 1
+            unpublished_reply=if ($state.last_processed -in $pendingIds) { $state.pending_terminal.id }
+        })
+    }
 }
 $results = @($results | Sort-Object created_at -Descending)
 if ($Json) { ConvertTo-Json -InputObject $results -Depth 8 }
-else { $results | Format-Table pair_id,worker_name,mode,isolation,codex_model,codex_reasoning,status,queue_depth -AutoSize }
+else { $results | Format-Table pair_id,worker_name,mode,isolation,codex_model,codex_reasoning,status,queue_depth -AutoSize; $results.build | Format-List }

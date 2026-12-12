@@ -8,7 +8,7 @@ $pairs = @()
 # bogus worker whose every property is itself an array.
 foreach ($pair in $parsed) { $pairs += $pair }
 $workers = @($pairs | ForEach-Object {
-    [PSCustomObject]@{
+    $worker = [PSCustomObject]@{
         worker_id=$_.pair_id; pair_id=$_.pair_id; name=$_.worker_name; owner_id=$_.owner_id; mode=$_.mode; sandbox=$_.sandbox
         isolation=$_.isolation; model=$_.codex_model; reasoning=$_.codex_reasoning; status=$_.status
         project_cwd=$_.project_cwd; source_project_cwd=$_.source_project_cwd; listener_pid=$_.listener_pid
@@ -18,5 +18,7 @@ $workers = @($pairs | ForEach-Object {
         idle_timeout_sec=$_.idle_timeout_sec
         progress_count=$_.progress_count; last_progress_at=$_.last_progress_at; last_progress=$_.last_progress; max_progress_updates=$_.max_progress_updates
     }
+    if ($_.build) { $worker | Add-Member build $_.build }
+    $worker
 })
-if ($Json) { ConvertTo-Json -InputObject $workers -Depth 8 } else { $workers | Format-Table worker_id,name,mode,isolation,model,reasoning,status,queue_depth -AutoSize }
+if ($Json) { ConvertTo-Json -InputObject $workers -Depth 8 } else { $workers | Format-Table worker_id,name,mode,isolation,model,reasoning,status,queue_depth -AutoSize; $workers.build | Format-List }

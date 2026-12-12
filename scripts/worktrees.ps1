@@ -6,7 +6,7 @@ function Get-CoReviewWorktreeRoot {
 }
 
 function Invoke-CoReviewGit {
-    param([string]$Root, [string[]]$Arguments, [string]$Index, [switch]$Raw)
+    param([string]$Root, [string[]]$Arguments, [string]$Index, [switch]$Raw, [int]$TimeoutSec=0, [scriptblock]$OnStart)
     $psi = [Diagnostics.ProcessStartInfo]::new("git.exe")
     $psi.WorkingDirectory = $Root
     $psi.UseShellExecute = $false
@@ -14,12 +14,25 @@ function Invoke-CoReviewGit {
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+    # Inspection builds a temporary index without invoking repository hooks.
+    if ($script:inspectionHooks) { $Arguments = @("-c","core.hooksPath=$script:inspectionHooks") + $Arguments }
     $psi.Arguments = ($Arguments | ForEach-Object { ConvertTo-CoReviewCommandLineArgument $_ }) -join " "
     if ($Index) { $psi.EnvironmentVariables["GIT_INDEX_FILE"] = $Index }
     $proc = [Diagnostics.Process]::Start($psi)
     try {
         $errors = $proc.StandardError.ReadToEndAsync()
-        if ($Raw) {
+        if ($TimeoutSec) {
+            $stdout = $proc.StandardOutput.ReadToEndAsync()
+            if ($OnStart) {
+                try { & $OnStart $proc.Id } catch { Stop-CoReviewProcessTree -ProcessId $proc.Id; throw }
+            }
+            if (!$proc.WaitForExit($TimeoutSec * 1000)) {
+                Stop-CoReviewProcessTree -ProcessId $proc.Id
+                throw "git $($Arguments[0]) timed out after $TimeoutSec seconds"
+            }
+            if (!$stdout.Wait(2000) -or !$errors.Wait(2000)) { throw "git commit output did not close" }
+            $output = $stdout.Result
+        } elseif ($Raw) {
             $buffer = [IO.MemoryStream]::new()
             $proc.StandardOutput.BaseStream.CopyTo($buffer)
             $output = [Text.UTF8Encoding]::new($false,$true).GetString($buffer.ToArray())
@@ -100,12 +113,13 @@ function ConvertFrom-BuildDiff {
         $modes.Add($entries[$i+1],"$($Matches.old) $($Matches.new)")
     }
     $guard = [ordered]@{ measurement_ok=$true; passed=$false; additions=0L; deletions=0L; changed_lines=0L
-        max_changed_lines=$Meta.max_changed_lines; binary_paths=@(); forbidden_paths=@(); mode_changes=@(); violations=@() }
+        max_changed_lines=$Meta.max_changed_lines; binary_paths=@(); forbidden_paths=@(); mode_changes=@(); git_policy_paths=@(); violations=@() }
     $records = $Stats.Split([char]0)
     if ($records[-1]) { throw "Incomplete Git numstat" }
     for ($i=0; $i -lt $records.Count-1; $i++) {
         $add,$del,$path = $records[$i] -split '\t',3
         if (!$path -or !$modes.ContainsKey($path)) { throw "Unknown or duplicate Git numstat path: $path" }
+        if ($path -match '(^|/)\.git(ignore|attributes)\z') { $guard.git_policy_paths += $path }
         $mode = $modes[$path]
         [void]$modes.Remove($path)
         if ($mode.Contains('160000')) { $guard.violations += "Submodule change: $path" }
@@ -175,14 +189,14 @@ function Measure-BuildCandidate {
 }
 
 function New-BuildPreparation {
-    param($Root, $Prep, $Acceptance)
+    param($Root, $Prep, $Acceptance, [int]$TimeoutSec=60, [scriptblock]$OnStart)
     [void](Invoke-CoReviewGit $Root @("worktree","add","--detach","--no-checkout",$Prep,$Acceptance.base))
     [void](Invoke-CoReviewGit $Prep @("read-tree","--reset","-u",$Acceptance.tree))
     if ((Invoke-CoReviewGit $Prep @("write-tree")) -cne $Acceptance.tree) { throw "Preparation tree mismatch" }
     $file = "$Prep.message"
     try {
         [IO.File]::WriteAllText($file,$Acceptance.message,[Text.UTF8Encoding]::new($false))
-        [void](Invoke-CoReviewGit $Prep @("commit","--cleanup=verbatim","--file",$file))
+        [void](Invoke-CoReviewGit $Prep @("commit","--cleanup=verbatim","--file",$file) -TimeoutSec $TimeoutSec -OnStart $OnStart)
     } finally { [IO.File]::Delete($file) }
 }
 

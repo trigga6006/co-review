@@ -7,6 +7,7 @@ function Get-CoReviewRoot {
 
 function Write-CoReviewJson {
     param([string]$Path, $Value)
+    $ErrorActionPreference = "Stop"
     $temp = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
     try {
         $json = ConvertTo-Json -InputObject $Value -Depth 30 -ErrorAction Stop
@@ -37,6 +38,37 @@ function Start-CoReviewRedirectedProcess {
         [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
         return [Diagnostics.Process]::Start($StartInfo)
     } finally { [Console]::InputEncoding = $previous }
+}
+
+# All dispatched attempts are charged. Only finalization can use the two extra slots.
+function Get-CoReviewTurnLimit {
+    param($Meta, $Action)
+    $limit = [int]$Meta.max_turns
+    if ($limit -and $Meta.mode -eq "build" -and $Action -ceq "accept") { $limit += 2 }
+    return $limit
+}
+
+function Get-CoReviewWaitSeconds {
+    param($PairDir, $RequestId, [switch]$Extension)
+    $meta = Get-NormalizedPairMetadata $PairDir
+    if ($meta.mode -ne "build") { if (!$Extension) { return 600 }; return }
+    $inbox = Join-Path $PairDir "to-codex.jsonl"
+    if (!$RequestId) { $RequestId = Get-CoReviewPendingRequestIds $inbox "$PairDir\to-claude.jsonl" | Select-Object -First 1 }
+    $active = if (Test-Path "$PairDir\active-turn.json") {
+        try { Get-Content "$PairDir\active-turn.json" -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json } catch {}
+    }
+    if ($Extension) {
+        if ($active.message_id -eq $RequestId -and $active.deadline) {
+            return [Math]::Ceiling(([DateTimeOffset]::Parse($active.deadline) - [DateTimeOffset]::Now).TotalSeconds) + 120
+        }
+        return
+    }
+    $timeout = $meta.codex_timeout_sec
+    $request = (Read-CoReviewJsonlTail $inbox).records.value | Where-Object { $_.id -eq $RequestId }
+    if ($request.turn_timeout_sec) { $timeout = $request.turn_timeout_sec }
+    elseif ($active.message_id -eq $RequestId -and $active.timeout_sec) { $timeout = $active.timeout_sec }
+    # Allow startup/configuration, host commit and a minute of delivery slack.
+    return [int]$timeout + 220
 }
 
 function Test-CoReviewWriter {
@@ -189,7 +221,7 @@ function Read-CoReviewJsonlTail {
             if ($bytes[$i] -eq 10) { $lastNewline = $i; break }
         }
         if ($lastNewline -lt 0) { return [PSCustomObject]@{ records=@(); next_offset=$Offset; file_length=$stream.Length } }
-        $text = [System.Text.Encoding]::UTF8.GetString($bytes, 0, $lastNewline + 1)
+        $text = [Text.UTF8Encoding]::new($false,$true).GetString($bytes, 0, $lastNewline + 1)
         $records = New-Object System.Collections.Generic.List[object]
         [long]$cursor = $Offset
         foreach ($line in @($text -split "`n")) {
@@ -205,6 +237,58 @@ function Read-CoReviewJsonlTail {
         }
         return [PSCustomObject]@{ records=$records.ToArray(); next_offset=($Offset + $lastNewline + 1); file_length=$stream.Length }
     } finally { $stream.Dispose() }
+}
+
+# Validate both journals before moving a recovered writer's cursor or publishing anything.
+function Get-CoReviewRecovery {
+    param($State, $Inbox, $Outbox, $Active, [switch]$Writer)
+    $ErrorActionPreference = "Stop"
+    if ($Writer -and (!(Test-Path $Inbox) -or !(Test-Path $Outbox))) { throw "Missing writer journal" }
+    $requests = Read-CoReviewJsonlTail $Inbox
+    $responses = Read-CoReviewJsonlTail $Outbox
+    $offsets = @{}
+    $terminals = @{}
+    foreach ($tail in $requests,$responses) {
+        if ($tail.next_offset -ne $tail.file_length -or $tail.records.malformed -contains $true) { throw "Incomplete recovery journal" }
+    }
+    foreach ($r in $requests.records) {
+        $id = [string]$r.value.id
+        if ($id -cnotmatch '^msg-\d+$' -or $offsets.ContainsKey($id)) { throw "Invalid request journal" }
+        $offsets[$id] = $r.end_offset
+    }
+    foreach ($r in $responses.records.value) {
+        if ($r.type -eq "progress") { continue }
+        $id = [string]$r.in_reply_to
+        if ($r.type -notin "response","error" -or !$offsets[$id] -or $terminals[$id]) { throw "Inconsistent terminal journal" }
+        $terminals[$id] = $r
+    }
+    $last = [string]$State.last_processed
+    $offset = [long]$offsets[$last]
+    $pending = $State.pending_terminal
+    if ($State.commit_intent -and (!$offset -or $State.acceptance.request_id -cne $last -or
+        ($terminals[$last] -and $terminals[$last].id -cne $State.commit_intent.reply_id))) { throw "Invalid acceptance cursor" }
+    if (($last -and !$offset -and !($State.acceptance -and !$State.commit_intent -and $Active.message_id -eq $State.acceptance.request_id)) -or ($State.inbox_offset -and $State.inbox_offset -ne $offset)) { throw "Invalid recovery cursor" }
+    if ($pending) {
+        if (!$offset -or $pending.in_reply_to -cne $last -or $pending.id -cnotmatch '^cdx-\d+$' -or $pending.type -notin "response","error" -or
+            ($terminals[$last] -and ($terminals[$last].id -cne $pending.id -or $terminals[$last].type -ne $pending.type -or
+                $terminals[$last].content -cne $pending.content -or $terminals[$last].error -cne $pending.error))) { throw "Inconsistent pending terminal" }
+    }
+    $next = $null
+    $advance = $null
+    $advanced = 0
+    foreach ($r in $requests.records) {
+        $id = [string]$r.value.id
+        if ($r.end_offset -le $offset) {
+            if ($Writer -and !$terminals[$id] -and $id -ne $pending.in_reply_to -and
+                !($State.commit_intent -and $id -eq $State.acceptance.request_id)) { throw "Missing terminal for $id" }
+        } elseif ($terminals[$id]) {
+            if ($next) { throw "Out-of-order recovery journal" }
+            $advance = $r
+            $advanced++
+        } elseif (!$next) { $next = $id }
+    }
+    if ($Active -and (!$offsets[[string]$Active.message_id] -or $Active.message_id -notin $last,$advance.value.id,$next)) { throw "Invalid recovery marker" }
+    return @{next_offset=$offsets[[string]$next]; advanced=$advanced; publish=($pending -and !$terminals[$last]); advance=$advance; next=$next; terminals=$terminals}
 }
 
 function Get-PairDir {
@@ -424,7 +508,9 @@ function Get-CodexCapabilities {
         cache_stale = $cacheStale
         cli_version = $cliVersion
         models = @($models)
-        modes = @("review", "workhorse", "imagegen")
+        modes = @("review", "workhorse", "imagegen", "build")
+        build = @{transport="app-server"; connection_mode="direct"; isolation="worktree"; max_turns=12
+            finalization_allowance=2; codex_timeout_sec=900; max_progress_updates=6; max_changed_lines=200}
         fanout_tiers = @(Get-CoReviewFanoutTiers)
         global_worker_soft_cap = 32
         sandboxes = @("read-only", "workspace-write", "danger-full-access")
@@ -993,6 +1079,7 @@ function Test-WriterLeaseOwnerLive {
     param([Parameter(Mandatory=$true)]$Lease)
     $ownerPairDir = [string]$Lease.pair_dir
     if ([string]::IsNullOrWhiteSpace($ownerPairDir) -or -not (Test-Path -LiteralPath $ownerPairDir -PathType Container)) { return $false }
+    if (Test-Path (Join-Path $ownerPairDir "active-turn.json")) { return $true }
     $listenerPid = $null
     if (Test-CoReviewListenerAlive -PairDir $ownerPairDir -ListenerPid ([ref]$listenerPid)) { return $true }
     try {
@@ -1077,7 +1164,7 @@ function Release-WriterLeaseUnlocked {
     $leasePath = Get-WriterLeasePath -WorkingDirectory $WorkingDirectory
     if (-not (Test-Path -LiteralPath $leasePath -PathType Leaf)) { return }
     try { $lease = Get-Content -LiteralPath $leasePath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return }
-    if ([string]$lease.pair_id -eq $PairId) { Remove-Item -LiteralPath $leasePath -Force -ErrorAction SilentlyContinue }
+    if ([string]$lease.pair_id -eq $PairId -and !(Test-Path (Join-Path $lease.pair_dir "active-turn.json"))) { Remove-Item -LiteralPath $leasePath -Force -ErrorAction SilentlyContinue }
 }
 
 function Release-WriterLease {

@@ -39,7 +39,8 @@ Write-Output "Mode defaults:"
 $modeTable = @(
     [PSCustomObject]@{ mode = "review"; sandbox = "read-only" },
     [PSCustomObject]@{ mode = "workhorse"; sandbox = "workspace-write" },
-    [PSCustomObject]@{ mode = "imagegen"; sandbox = "workspace-write" }
+    [PSCustomObject]@{ mode = "imagegen"; sandbox = "workspace-write" },
+    [PSCustomObject]@{ mode = "build"; sandbox = "read-only / workspace-write (direct app-server, managed worktree)" }
 ) | Format-Table -AutoSize | Out-String
 Write-Output $modeTable.TrimEnd()
 Write-Output ""

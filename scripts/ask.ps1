@@ -49,6 +49,8 @@ if ([string]::IsNullOrWhiteSpace($msgId)) {
     exit 1
 }
 
+$implicitWait = !$PSBoundParameters.ContainsKey("TimeoutSec")
+if ($implicitWait) { $TimeoutSec = Get-CoReviewWaitSeconds $pairDir $msgId }
 Write-Host "[co-review] Sent $msgId. Waiting for Codex (timeout ${TimeoutSec}s)..." -ForegroundColor Cyan
 
 $deadline = (Get-Date).AddSeconds($TimeoutSec)
@@ -71,6 +73,10 @@ try {
         }
         if ($reply) { break }
         if ((Get-Date) -ge $deadline) {
+            if ($implicitWait) {
+                $extra = Get-CoReviewWaitSeconds $pairDir $msgId -Extension
+                if ($extra -gt 0) { $deadline = (Get-Date).AddSeconds($extra); continue }
+            }
             $cancelResult = $null
             $cancelError = ""
             if (-not $LeaveRunning) {
@@ -80,7 +86,7 @@ try {
             $suffix = if ($LeaveRunning) {
                 " The Codex turn was left running."
             } elseif (-not [string]::IsNullOrWhiteSpace($cancelError) -or [string]$cancelResult.status -eq "cancellation-unconfirmed") {
-                $detail = if ([string]::IsNullOrWhiteSpace($cancelError)) { "the shared turn has not supplied an interruptible turn id" } else { $cancelError }
+                $detail = if ([string]::IsNullOrWhiteSpace($cancelError)) { "the host has not confirmed termination" } else { $cancelError }
                 " Cancellation is unconfirmed ($detail). The bounded listener remains responsible for interrupting or timing out the turn; it was not killed or reported as cancelled."
             } else {
                 " Cancellation was requested to prevent hidden background work (status=$([string]$cancelResult.status))."
